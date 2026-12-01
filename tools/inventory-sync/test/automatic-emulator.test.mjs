@@ -23,7 +23,7 @@ async function seed(p,id='legacy',extra={}){
 }
 before(()=>{rt=createEmulatorRuntime();api=createAutomaticImport({db:rt.db});});
 beforeEach(async()=>{
- for(const col of ['productos','existencias','importaciones_excel','historial_importaciones','categorias','marcas','usuarios'])await rt.db.recursiveDelete(rt.db.collection(col));
+ for(const col of ['productos','existencias','importaciones_excel','historial_importaciones','novedades_productos','categorias','marcas','usuarios'])await rt.db.recursiveDelete(rt.db.collection(col));
  await rt.db.doc(`usuarios/${actor.uid}`).set({role:'ADMIN',estado:'ACTIVO'});
 });
 after(async()=>{await rt?.close();});
@@ -32,6 +32,39 @@ test('Emulator: vista previa no escribe inventario; confirmar crea productos y s
  const p=product(0),j=await preview(source([p]));assert.equal((await rt.db.collection('productos').get()).size,0);assert.equal((await rt.db.collection('existencias').get()).size,0);
  assert.equal(j.preview.productsCreated,1);const end=await sync(j);assert.equal(end.status,'COMPLETED');assert.equal(end.summary.productsCreated,1);assert.equal(end.summary.seriesCreated,1);
  const stored=(await rt.db.collection('productos').get()).docs[0];assert.equal(stored.get('stock'),p.stock);assert.equal(stored.get('codigo'),p.code);
+});
+
+test('Emulator: novedades distinguen alta, cambio real, sin cambios y revisión por usuario',async()=>{
+ const originalProduct=product(0),first=await sync(await preview(source([originalProduct])));
+ const productDoc=(await rt.db.collection('productos').where('codigo','==',originalProduct.code).get()).docs[0];
+ const novelty=rt.db.doc(`novedades_productos/${productDoc.id}`),actor2={uid:'auto-admin-2',role:'ADMIN',email:'other@example.test'};
+ await rt.db.doc(`usuarios/${actor2.uid}`).set({role:'ADMIN',estado:'ACTIVO'});
+ let stored=await novelty.get();assert.equal(stored.get('tipo'),'NUEVO');assert.equal(stored.get('importacionId'),first.id);
+ assert.deepEqual(await api.pendingProducts(actor,[productDoc.id]),[productDoc.id]);
+ assert.equal(await api.markProductReviewed(actor,productDoc.id),true);
+ assert.deepEqual(await api.pendingProducts(actor,[productDoc.id]),[]);
+ assert.deepEqual(await api.pendingProducts(actor2,[productDoc.id]),[productDoc.id]);
+ assert.equal((await novelty.collection('importaciones').get()).size,1);
+
+ const unchanged=await sync(await preview(source([originalProduct])));
+ assert.equal(unchanged.summary.productsUnchanged,1);
+ stored=await novelty.get();assert.equal(stored.get('importacionId'),first.id);assert.equal((await novelty.collection('importaciones').get()).size,1);
+
+ const changed=structuredClone(originalProduct);changed.serials[0].quantity++;changed.stock++;changed.reportedQuantity=changed.stock;
+ const second=await sync(await preview(source([changed])));
+ stored=await novelty.get();assert.equal(stored.get('tipo'),'ACTUALIZADO');assert.equal(stored.get('importacionId'),second.id);
+ assert.equal((await novelty.collection('importaciones').get()).size,2);
+ assert.deepEqual(await api.pendingProducts(actor,[productDoc.id]),[productDoc.id]);
+ assert.deepEqual(await api.pendingProducts(actor2,[productDoc.id]),[productDoc.id]);
+
+ await novelty.update({categoriaId:'cat-novelty'});
+ assert.deepEqual(await api.pendingCategories(actor,['cat-novelty']),['cat-novelty']);
+ await api.markProductReviewed(actor,productDoc.id);
+ assert.deepEqual(await api.pendingCategories(actor,['cat-novelty']),[]);
+ assert.deepEqual(await api.pendingCategories(actor2,['cat-novelty']),['cat-novelty']);
+ const restored=createAutomaticImport({db:rt.db});
+ assert.deepEqual(await restored.pendingProducts(actor,[productDoc.id]),[]);
+ assert.deepEqual(await restored.pendingProducts(actor2,[productDoc.id]),[productDoc.id]);
 });
 
 test('Emulator: el análisis nuevo termina en revisión sin clasificar ni permitir sincronización',async()=>{

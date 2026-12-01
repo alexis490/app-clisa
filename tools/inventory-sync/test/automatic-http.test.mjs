@@ -106,3 +106,20 @@ test('Exportación solo GET, con token y rol vigentes, sin llamadas de sincroniz
  const denied=await running(t,{firebase:{...fake,readProfile:async()=>({role:'ADMIN',estado:'BLOQUEADO'})},service:{exportPage:async()=>{throw Error('No debe ejecutarse');}}});
  assert.equal((await fetch(denied+'/v1/admin/excel-imports/x/export',{headers})).status,403);
 });
+
+test('Novedades de productos: consultas y revisión requieren cuenta autorizada y UID autenticado',async t=>{
+ const calls=[];const service={
+  pendingProducts:async(actor,ids)=>{calls.push(['products',actor.uid,ids]);return ids.filter(id=>id==='p-new');},
+  pendingCategories:async(actor,ids)=>{calls.push(['categories',actor.uid,ids]);return ids.filter(id=>id==='cat-new');},
+  markProductReviewed:async(actor,id)=>{calls.push(['review',actor.uid,id]);return true;}
+ };
+ const url=await running(t,{service});
+ assert.equal((await fetch(url+'/v1/admin/product-novelties?productId=p-new')).status,401);
+ const products=await fetch(url+'/v1/admin/product-novelties?productId=p-new&productId=p-old',{headers});
+ assert.equal(products.status,200);assert.deepEqual((await products.json()).pendingProductIds,['p-new']);
+ const categories=await fetch(url+'/v1/admin/product-novelties?categoryId=cat-new&categoryId=cat-old',{headers});
+ assert.equal(categories.status,200);assert.deepEqual((await categories.json()).pendingCategoryIds,['cat-new']);
+ const reviewed=await fetch(url+'/v1/admin/product-novelties/p-new/reviewed',{method:'POST',headers});
+ assert.equal(reviewed.status,200);assert.deepEqual(await reviewed.json(),{schemaVersion:1,productId:'p-new',reviewed:true});
+ assert.deepEqual(calls,[['products','ADMIN',['p-new','p-old']],['categories','ADMIN',['cat-new','cat-old']],['review','ADMIN','p-new']]);
+});

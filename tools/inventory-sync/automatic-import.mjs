@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath,FieldValue } from 'firebase-admin/firestore';
 import { parseRules } from './classification.mjs';
 import { classifyBatch } from './automatic-classification.mjs';
 import { document,version,planProduct,countersFor,emptyCounters } from './automatic-plan.mjs';
@@ -17,6 +17,45 @@ const check=(ok,code='IMPORT_CHANGED')=>{if(!ok)throw new HttpError(409,code);};
 const plus=(a,b)=>Object.fromEntries(Object.keys(emptyCounters()).map(k=>[k,(a[k]??0)+(b[k]??0)]));
 const path='importaciones_excel';
 
+/** Per-user novelty state is available even when automatic imports are disabled. */
+export function createProductNoveltyService(db){
+ const validDocumentId=value=>typeof value==='string'&&value.length>0&&value.length<=1500&&!value.includes('/');
+ async function pendingProducts(actor,productIds){
+  check(['ADMIN','SUPER_ADMIN'].includes(actor.role)&&validDocumentId(actor.uid),'FORBIDDEN');
+  check(Array.isArray(productIds)&&productIds.length<=30&&productIds.every(validDocumentId),'INVALID_PRODUCT_IDS');
+  if(!productIds.length)return [];
+  const found=await db.collection('novedades_productos').where(FieldPath.documentId(),'in',productIds).get();
+  const reviews=await Promise.all(found.docs.map(d=>d.ref.collection('revisiones').doc(actor.uid).get()));
+  return found.docs.filter((doc,i)=>reviews[i].get('importacionId')!==doc.get('importacionId')).map(doc=>doc.id);
+ }
+ async function pendingCategories(actor,categoryIds){
+  check(['ADMIN','SUPER_ADMIN'].includes(actor.role)&&validDocumentId(actor.uid),'FORBIDDEN');
+  check(Array.isArray(categoryIds)&&categoryIds.length<=30&&categoryIds.every(validDocumentId),'INVALID_CATEGORY_IDS');
+  if(!categoryIds.length)return [];
+  const pending=new Set();let cursor=null;
+  while(true){
+   let query=db.collection('novedades_productos').where('categoriaId','in',categoryIds).limit(50);
+   if(cursor)query=query.startAfter(cursor);
+   const page=await query.get();if(page.empty)break;
+   const reviews=await Promise.all(page.docs.map(d=>d.ref.collection('revisiones').doc(actor.uid).get()));
+   page.docs.forEach((doc,i)=>{if(reviews[i].get('importacionId')!==doc.get('importacionId'))pending.add(doc.get('categoriaId'));});
+   cursor=page.docs[page.docs.length-1];if(page.size<50)break;
+  }
+  return [...pending];
+ }
+ async function markProductReviewed(actor,productId){
+  check(['ADMIN','SUPER_ADMIN'].includes(actor.role)&&validDocumentId(actor.uid)&&validDocumentId(productId),'FORBIDDEN');
+  const novelty=db.collection('novedades_productos').doc(productId),review=novelty.collection('revisiones').doc(actor.uid);
+  return db.runTransaction(async tx=>{
+   const [current,seen]=await tx.getAll(novelty,review);if(!current.exists)return false;
+   const importacionId=current.get('importacionId');check(typeof importacionId==='string'&&validDocumentId(importacionId),'NOVELTY_INVALID');
+   if(seen.get('importacionId')!==importacionId)tx.set(review,{importacionId,revisadoEn:FieldValue.serverTimestamp()});
+   return true;
+  });
+ }
+ return {pendingProducts,pendingCategories,markProductReviewed};
+}
+
 export function readSourceWorker(bytes,filename,mappings,timeoutMs=15000,formatOnly=false){
  return new Promise((resolve,reject)=>{
   const worker=new Worker(new URL('./source-worker.mjs',import.meta.url),{workerData:{bytes,filename,mappings,formatOnly},env:{},resourceLimits:{maxOldGenerationSizeMb:128,maxYoungGenerationSizeMb:16}});
@@ -29,6 +68,7 @@ export function readSourceWorker(bytes,filename,mappings,timeoutMs=15000,formatO
 
 /** Durable plans and receipts. Each request advances a bounded number of products. */
 export function createAutomaticImport({db,apiKey,model,fetcher}){
+ const novelties=createProductNoveltyService(db);
  const jobRef=id=>{check(typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id),'INVALID_IMPORT');return db.collection(path).doc(id);};
  const units=ref=>ref.collection('productos');
  async function own(ref,actor){const d=await ref.get();check(d.exists&&d.get('uid')===actor.uid,'IMPORT_NOT_FOUND');return d.data();}
@@ -218,6 +258,18 @@ export function createAutomaticImport({db,apiKey,model,fetcher}){
       }
      }
      for(const op of plan.operations){const data={...op.fields,actualizadoEn:FieldValue.serverTimestamp()};op.type.startsWith('CREATE_')?tx.create(db.doc(op.path),data):tx.update(db.doc(op.path),data);}
+     const productChange=plan.operations.find(op=>op.path===`productos/${plan.productId}`&&['CREATE_PRODUCT','UPDATE_PRODUCT'].includes(op.type));
+     const previous=productDocs.docs.find(doc=>doc.id===plan.productId);
+     const actualProductChange=productChange&&(productChange.type==='CREATE_PRODUCT'||Object.entries(productChange.fields).some(([key,value])=>previous?.get(key)!==value));
+     if(actualProductChange){
+      const categoryId=productChange.fields.categoriaId??previous?.get('categoriaId')??null;
+      const kind=productChange.type==='CREATE_PRODUCT'?'NUEVO':'ACTUALIZADO';
+      const novelty=db.collection('novedades_productos').doc(plan.productId);
+      const event=novelty.collection('importaciones').doc(ref.id);
+      const record={productoId:plan.productId,importacionId:ref.id,tipo:kind,importadoEn:FieldValue.serverTimestamp(),...(typeof categoryId==='string'&&categoryId?{categoriaId:categoryId}:{})};
+      tx.set(novelty,record);
+      tx.create(event,record);
+     }
     }
     const counts=countersFor(plan);tx.update(uref,{plan,receipt:{status:plan.excluded?'OMITTED':'APPLIED',counts,at:FieldValue.serverTimestamp()}});
     tx.update(ref,{cursor:i+1,summary:plus(job.summary,counts)});
@@ -270,5 +322,5 @@ export function createAutomaticImport({db,apiKey,model,fetcher}){
   }
   return {schemaVersion:1,section,offset,nextOffset,complete,job:metadata,data};
  }
- return {create,advance,review,classify,confirm,view,exportPage};
+ return {create,advance,review,classify,confirm,view,exportPage,...novelties};
 }

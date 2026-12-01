@@ -4,7 +4,7 @@ import { rateLimit } from 'express-rate-limit';
 import { randomUUID } from 'node:crypto';
 import { HttpError,prepareInWorker } from './http-proposal.mjs';
 import { readProposalUpload } from './http-upload.mjs';
-import { createAutomaticImport,readSourceWorker } from './automatic-import.mjs';
+import { createAutomaticImport,createProductNoveltyService,readSourceWorker } from './automatic-import.mjs';
 
 const authenticatedFailures=new Set(['auth/argument-error','auth/invalid-id-token','auth/id-token-expired','auth/id-token-revoked','auth/user-not-found']);
 const adminClaims=c=>['ADMIN','SUPER_ADMIN'].includes(c?.role)&&c.admin===true&&(c.role!=='SUPER_ADMIN'||c.superAdmin===true);
@@ -13,6 +13,7 @@ const finished=res=>res.writableEnded||res.destroyed;
 
 export function createHttpApp({config,firebase=null,logger=()=>{},automaticImport=null}){
  const imports=automaticImport??(config.automaticImportEnabled&&firebase?.inventoryDb?createAutomaticImport({db:firebase.inventoryDb,apiKey:process.env.GEMINI_API_KEY,model:process.env.GEMINI_MODEL}):null);
+ const novelties=firebase?.inventoryDb?createProductNoveltyService(firebase.inventoryDb):null;
  const app=express();app.disable('x-powered-by');app.set('trust proxy',config.trustProxyHops);
  app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'none'"],frameAncestors:["'none'"]}},frameguard:{action:'deny'}}));
  app.use((req,res,next)=>{
@@ -119,6 +120,24 @@ export function createHttpApp({config,firebase=null,logger=()=>{},automaticImpor
   for(const action of ['advance','review','classify','confirm'])app.post(`/v1/admin/excel-imports/:id/${action}`,async(req,res,next)=>{
    try{const result=await imports[action](req.params.id,res.locals.principal);if(!finished(res))res.json(result);}catch(error){next(error);}
   });
+ }
+ if(novelties){
+  app.get('/v1/admin/product-novelties',async(req,res,next)=>{try{
+   const actor=res.locals.principal;
+   const categoryIds=Array.isArray(req.query.categoryId)?req.query.categoryId:typeof req.query.categoryId==='string'?[req.query.categoryId]:[];
+   if(categoryIds.length){
+    const pendingCategoryIds=await novelties.pendingCategories(actor,categoryIds);
+    if(!finished(res))res.json({schemaVersion:1,categoryIds,pendingCategoryIds});
+   }else{
+    const productIds=Array.isArray(req.query.productId)?req.query.productId:typeof req.query.productId==='string'?[req.query.productId]:[];
+    const pendingProductIds=await novelties.pendingProducts(actor,productIds);
+    if(!finished(res))res.json({schemaVersion:1,productIds,pendingProductIds});
+   }
+  }catch(error){next(error);}});
+  app.post('/v1/admin/product-novelties/:productId/reviewed',async(req,res,next)=>{try{
+   const reviewed=await novelties.markProductReviewed(res.locals.principal,req.params.productId);
+   if(!finished(res))res.json({schemaVersion:1,productId:req.params.productId,reviewed});
+  }catch(error){next(error);}});
  }
  app.use((req,res)=>reject(res,404,'NOT_FOUND'));
  app.use((error,req,res,next)=>{
