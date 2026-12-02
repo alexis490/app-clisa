@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.auth
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import android.util.Patterns
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
@@ -63,6 +65,7 @@ fun AuthScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("login", view) }
     val focusManager = LocalFocusManager.current
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
@@ -158,7 +161,13 @@ fun AuthScreen(
                     Button(onClick = {
                         submitted = true
                         if (emailValid && passwordValid && (!register || (name.isNotBlank() && confirmation == password && terms))) {
-                            if (register) onRegister(name, email, password) else onLogin(email, password, rememberMe)
+                            if (register) {
+                                PerformanceMetrics.navigationStarted("account_registration")
+                                onRegister(name, email, password)
+                            } else {
+                                PerformanceMetrics.navigationStarted("login")
+                                onLogin(email, password, rememberMe)
+                            }
                         }
                     }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White, disabledContainerColor = Blue.copy(alpha = .5f))) {
                         if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
@@ -172,7 +181,7 @@ fun AuthScreen(
                             HorizontalDivider(Modifier.weight(1f), color = Color(0xFF687D9F))
                         }
                         Spacer(Modifier.height(16.dp))
-                        OutlinedButton(onClick = { onGoogle(context, rememberMe) }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp), border = null, colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0xFFF4F5FA), contentColor = Navy)) {
+                        OutlinedButton(onClick = { PerformanceMetrics.navigationStarted("google_login"); onGoogle(context, rememberMe) }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp), border = null, colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0xFFF4F5FA), contentColor = Navy)) {
                             Image(painter = painterResource(R.drawable.google_logo), contentDescription = null, modifier = Modifier.size(22.dp))
                             Spacer(Modifier.width(12.dp))
                             Text("Continuar con Google", style = MaterialTheme.typography.labelLarge)
@@ -184,7 +193,7 @@ fun AuthScreen(
                         TextButton(onClick = { navigate(!register) }, enabled = !busy, contentPadding = PaddingValues(horizontal = 5.dp), colors = ButtonDefaults.textButtonColors(contentColor = LinkBlue)) { Text(if (register) "Iniciar sesión" else "Regístrate", style = MaterialTheme.typography.labelMedium) }
                     }
                     if (!register) {
-                        TextButton(onClick = onDemoAccess, enabled = !busy, modifier = Modifier.align(Alignment.CenterHorizontally), colors = ButtonDefaults.textButtonColors(contentColor = Muted)) {
+                        TextButton(onClick = { PerformanceMetrics.navigationStarted("demo_home"); PerformanceMetrics.navigationEvent("navigation_selected", "demo_home"); onDemoAccess() }, enabled = !busy, modifier = Modifier.align(Alignment.CenterHorizontally), colors = ButtonDefaults.textButtonColors(contentColor = Muted)) {
                             Text("Explorar demostración", style = MaterialTheme.typography.bodySmall)
                         }
                     }

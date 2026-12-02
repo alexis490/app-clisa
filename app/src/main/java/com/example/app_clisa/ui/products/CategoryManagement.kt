@@ -57,6 +57,10 @@ internal class CategoryManagementState {
     var filter by mutableStateOf(CatalogStockFilter.ALL)
     var countsError by mutableStateOf<String?>(null)
     var countsLoading by mutableStateOf(false)
+    var noveltyError by mutableStateOf<String?>(null)
+    var noveltyRefreshTick by mutableIntStateOf(0)
+    val pendingCategories = mutableStateMapOf<String, Boolean>()
+    val pendingProducts = mutableStateMapOf<String, Set<String>>()
     val counts = mutableStateMapOf<String, CategoryCounts>()
     val feeds = mutableMapOf<Pair<String, CatalogStockFilter>, CategoryFeed>()
     val categoryScroll = LazyListState()
@@ -64,12 +68,45 @@ internal class CategoryManagementState {
 }
 
 @Composable
-internal fun CategoryManagement(catalog: ProductCatalog, state: CategoryManagementState, authenticated: Boolean,
+internal fun CategoryManagement(catalog: ProductCatalog, state: CategoryManagementState, novelties: ProductNoveltyRepository, authenticated: Boolean,
     onBack: () -> Unit, onProduct: (CatalogProduct) -> Unit) {
     val scope = rememberCoroutineScope()
     val category = state.category
     val filter = state.filter
     val feed = category?.let { state.feed(it.id) }
+    val categoryNoveltyRequests = remember(novelties.currentUid, state.noveltyRefreshTick) { mutableSetOf<String>() }
+    suspend fun refreshCategoryNovelties(ids: List<String> = state.categories?.categories.orEmpty().map { it.id }) {
+        val requestUid = novelties.currentUid ?: return
+        val requestTick = state.noveltyRefreshTick
+        val freshIds = ids.distinct().filter { it !in categoryNoveltyRequests }
+        if (freshIds.isEmpty()) return
+        // Reserve before suspending so the initial load, pagination and refresh cannot issue the same batch twice.
+        categoryNoveltyRequests.addAll(freshIds)
+        try {
+            freshIds.chunked(30).forEach { batch ->
+                val pending = novelties.pendingCategories(batch)
+                if (state.noveltyRefreshTick != requestTick || novelties.currentUid != requestUid) return
+                batch.forEach { state.pendingCategories[it] = it in pending }
+            }
+            if (state.noveltyRefreshTick == requestTick && novelties.currentUid == requestUid) state.noveltyError = null
+        } catch (e: CancellationException) {
+            categoryNoveltyRequests.removeAll(freshIds.toSet())
+            throw e
+        } catch (e: Exception) {
+            categoryNoveltyRequests.removeAll(freshIds.toSet())
+            if (state.noveltyRefreshTick == requestTick && novelties.currentUid == requestUid)
+                state.noveltyError = novelties.errorMessage(e)
+        }
+    }
+    suspend fun refreshProductNovelties(chosen: CatalogCategory, products: List<CatalogProduct>) {
+        if (products.isEmpty()) { state.pendingProducts[chosen.id] = emptySet(); return }
+        try {
+            val pending = products.distinctBy { it.id }.chunked(30).flatMap { batch -> novelties.pendingProducts(batch.map { it.id }) }.toSet()
+            state.pendingProducts[chosen.id] = (state.pendingProducts[chosen.id].orEmpty() - products.map { it.id }.toSet()) + pending
+            state.noveltyError = null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { state.noveltyError = novelties.errorMessage(e) }
+    }
     fun leave() {
         if (state.category != null) {
             state.category = null; state.productQuery = ""; state.appliedQuery = ""
@@ -79,33 +116,48 @@ internal fun CategoryManagement(catalog: ProductCatalog, state: CategoryManageme
     suspend fun categories(more: Boolean = false) {
         if (state.categoriesLoading) return
         state.categoriesLoading = true; state.categoriesError = null
+        val load = PerformanceMetrics.begin("products", if (more) "more_categories_load" else "initial_categories_load")
+        var succeeded = false
         try {
             val old = state.categories
             val next = catalog.categories(if (more) old?.cursor else null)
             state.categories = if (more) next.copy(categories = (old?.categories.orEmpty() + next.categories).distinctBy { it.id }) else next
+            if (!more) PerformanceMetrics.contentReady("products", "first_categories_page")
             if (state.categoryCount == null) state.categoryCount = catalog.categoryCount()
+            if (more) scope.launch { refreshCategoryNovelties(next.categories.map { it.id }) }
+            succeeded = true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { state.categoriesError = inventoryError(e) }
-        finally { state.categoriesLoading = false }
+        finally { state.categoriesLoading = false; load.end(succeeded) }
     }
     suspend fun products(more: Boolean = false) {
         val chosen = category ?: return
         val target = feed ?: return
         if (target.loading) return
         target.loading = true; target.error = null
+        val load = PerformanceMetrics.begin("products", if (more) "more_category_products_load" else "initial_category_products_load")
+        var succeeded = false
         try {
             val old = target.page
             val next = catalog.categoryProducts(chosen.id, filter, if (more) old?.cursor else null)
             target.page = if (more) next.copy(products = (old?.products.orEmpty() + next.products).distinctBy { it.id }) else next
+            if (!more) PerformanceMetrics.contentReady("products", "first_category_products_page")
+            refreshProductNovelties(chosen, next.products)
+            succeeded = true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { target.error = inventoryError(e) }
-        finally { target.loading = false }
+        finally { target.loading = false; load.end(succeeded) }
     }
     LaunchedEffect(authenticated) {
         if (authenticated && state.categories == null) categories()
     }
-    LaunchedEffect(authenticated, category?.id, state.filter) {
-        if (authenticated && feed != null && feed.page == null) products()
+    LaunchedEffect(authenticated, category?.id, state.filter, state.noveltyRefreshTick) {
+        if (authenticated && feed != null) {
+            if (feed.page == null) products() else refreshProductNovelties(category!!, feed.page!!.products)
+        }
+    }
+    LaunchedEffect(authenticated, state.categories == null, state.noveltyRefreshTick, novelties.currentUid) {
+        if (authenticated && state.categories != null) refreshCategoryNovelties()
     }
     LaunchedEffect(authenticated, category?.id) {
         val chosen = category ?: return@LaunchedEffect
@@ -164,15 +216,16 @@ internal fun CategoryManagement(catalog: ProductCatalog, state: CategoryManageme
                         Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF062C69), border = BorderStroke(.5.dp, CardBorder)) {
                             Text(state.categoryCount?.toString() ?: "—", color = TextWhite, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                         }
-                        if (!compact) { Spacer(Modifier.weight(1f)); ExcelImportAction() }
+                        if (!compact) { Spacer(Modifier.weight(1f)); ExcelImportAction(onImportCompleted = { state.noveltyRefreshTick++ }) }
                     }
-                    if (compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { ExcelImportAction() }
+                    if (compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { ExcelImportAction(onImportCompleted = { state.noveltyRefreshTick++ }) }
                 }
             }
+            state.noveltyError?.let { Text("No se pudieron actualizar los indicadores de novedad. $it", color = Color(0xFFFF536F), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp)) }
             val visible = state.categories?.categories.orEmpty().filter { ProductSearch.matches(it.name, it.id, state.categoryQuery) ||
                 ProductSearch.normalize(state.categoryQuery).isEmpty() || ProductSearch.matches(it.description.orEmpty(), it.id, state.categoryQuery) }
             LazyColumn(state = state.categoryScroll, modifier = Modifier.weight(1f), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                items(visible, key = { it.id }) { item -> CategoryRow(item) {
+                items(visible, key = { it.id }) { item -> CategoryRow(item, state.pendingCategories[item.id] == true) {
                     state.category = item; state.productQuery = ""; state.appliedQuery = ""; state.filter = CatalogStockFilter.ALL
                 } }
                 item {
@@ -193,12 +246,13 @@ internal fun CategoryManagement(catalog: ProductCatalog, state: CategoryManageme
             val searching = state.appliedQuery.isNotEmpty()
             val visible = feed?.page?.products.orEmpty().filter { !searching || ProductSearch.matches(it.name, it.code, state.appliedQuery) }
             val pending = feed?.page?.hasMore == true
+            state.noveltyError?.let { Text("No se pudieron actualizar los indicadores de novedad. $it", color = Color(0xFFFF536F), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp)) }
             if (searching) Text("Busca en los productos cargados de esta categoría.${if (pending) " Quedan páginas por revisar." else ""}",
                 color = TextMuted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
             LazyColumn(state = listState, modifier = Modifier.weight(1f), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 items(visible, key = { it.id }) { product ->
                     Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF02182E), border = BorderStroke(1.dp, CardBorder)) {
-                        ProductRow(product.copy(category = product.category ?: category.name)) { onProduct(product) }
+                        ProductRow(product.copy(category = product.category ?: category.name), { onProduct(product) }, product.id in state.pendingProducts[category.id].orEmpty())
                     }
                 }
                 item {
@@ -231,7 +285,7 @@ private fun StockChip(label: String, count: Long?, selected: Boolean, modifier: 
 }
 
 @Composable
-private fun CategoryRow(category: CatalogCategory, onClick: () -> Unit) {
+private fun CategoryRow(category: CatalogCategory, hasPendingNovelty: Boolean, onClick: () -> Unit) {
     val label = ProductSearch.normalize(category.name)
     val index = when {
         "laptop" in label -> 1
@@ -252,6 +306,7 @@ private fun CategoryRow(category: CatalogCategory, onClick: () -> Unit) {
                 Text(category.name, color = TextWhite, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 category.description?.let { Text(it, color = TextMuted, style = MaterialTheme.typography.bodySmall) }
             }
+            if (hasPendingNovelty) ProductNoveltyStar(24.dp, Modifier.padding(end = 6.dp))
             RegisterIcon("right", TextWhite, null, 20.dp)
         }
     }

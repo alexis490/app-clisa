@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.products
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -49,6 +51,7 @@ private val Background = Color(0xFF020E21)
 fun ProductsScreen(onBack: () -> Unit, authenticated: Boolean) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("products", view) }
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
         val status = controller?.isAppearanceLightStatusBars
@@ -66,11 +69,13 @@ fun ProductsScreen(onBack: () -> Unit, authenticated: Boolean) {
     var details by remember { mutableStateOf<CatalogDetails?>(null) }
     var refresh by remember { mutableStateOf(0) }
     val categoryState = remember { CategoryManagementState() }
+    val noveltyRepository = remember { ProductNoveltyRepository() }
     val loading = false
     var error by remember { mutableStateOf<String?>(null) }
     var codePage by remember { mutableStateOf<CatalogCodePage?>(null) }
     var codesLoading by remember { mutableStateOf(false) }
     var codesError by remember { mutableStateOf<String?>(null) }
+    var noveltyReviewError by remember { mutableStateOf<String?>(null) }
     val codeCache = remember { mutableMapOf<String, CatalogCodePage>() }
     fun leave() { if (selected != null) selected = null else onBack() }
     BackHandler { leave() }
@@ -78,6 +83,14 @@ fun ProductsScreen(onBack: () -> Unit, authenticated: Boolean) {
         details = null
         val product = selected ?: return@LaunchedEffect
         details = catalog.details(product)
+    }
+    LaunchedEffect(selected?.id) {
+        val productId = selected?.id ?: return@LaunchedEffect
+        noveltyReviewError = null
+        try {
+            if (noveltyRepository.markReviewed(productId)) categoryState.noveltyRefreshTick++
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { noveltyReviewError = noveltyRepository.errorMessage(e) }
     }
     LaunchedEffect(selected?.id, refresh) {
         val product = selected ?: return@LaunchedEffect
@@ -124,7 +137,7 @@ fun ProductsScreen(onBack: () -> Unit, authenticated: Boolean) {
                 else if (selected != null) {
                     val resolved = details?.takeIf { it.product.id == selected!!.id }
                     val detailProduct = resolved?.let { selected!!.copy(category = it.product.category, brand = it.product.brand) } ?: selected!!
-                    ProductDetail(detailProduct, codePage, codesLoading, codesError, detailsError = resolved?.error, onMore = {
+                    ProductDetail(detailProduct, codePage, codesLoading, codesError, detailsError = resolved?.error, noveltyError = noveltyReviewError, onMore = {
                         val product = selected!!
                         val old = codePage
                         if (old != null && !codesLoading) {
@@ -142,7 +155,7 @@ fun ProductsScreen(onBack: () -> Unit, authenticated: Boolean) {
                             }
                         }
                     })
-                } else CategoryManagement(catalog, categoryState, authenticated, onBack, onProduct = { selected = it })
+                } else CategoryManagement(catalog, categoryState, noveltyRepository, authenticated, onBack, onProduct = { noveltyReviewError = null; selected = it })
             }
         }
     }
@@ -182,7 +195,7 @@ private fun StockGroup(title: String, count: Long?, accent: Color, expanded: Boo
         if (expanded) {
             products.forEach { product ->
                 HorizontalDivider(color = Border, thickness = .5.dp)
-                ProductRow(product) { onSelect(product) }
+                ProductRow(product, onClick = { onSelect(product) })
             }
             if (products.isEmpty() && !loading) Text(emptyMessage, color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
             if (hasMore) TextButton(onClick = onMore, enabled = !loading, modifier = Modifier.fillMaxWidth()) { Text("Cargar más") }
@@ -191,17 +204,20 @@ private fun StockGroup(title: String, count: Long?, accent: Color, expanded: Boo
 }
 
 @Composable
-internal fun ProductRow(product: CatalogProduct, onClick: () -> Unit) {
+internal fun ProductRow(product: CatalogProduct, onClick: () -> Unit, hasPendingNovelty: Boolean = false) {
     Surface(onClick = onClick, color = Color.Transparent) {
-        Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            ProductImage(60)
-            Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                Text(product.name, color = White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Text("Código: ${product.code}", color = Muted, style = MaterialTheme.typography.bodySmall)
-                product.category?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
+        Box(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().padding(start = 10.dp, top = 10.dp, bottom = 10.dp, end = if (hasPendingNovelty) 26.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                ProductImage(60)
+                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                    Text(product.name, color = White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("Código: ${product.code}", color = Muted, style = MaterialTheme.typography.bodySmall)
+                    product.category?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
+                }
+                StockBadge(product.stock)
+                RegisterIcon("right", White, null, 18.dp, Modifier.padding(start = 6.dp))
             }
-            StockBadge(product.stock)
-            RegisterIcon("right", White, null, 18.dp, Modifier.padding(start = 6.dp))
+            if (hasPendingNovelty) ProductNoveltyStar(16.dp, Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp))
         }
     }
 }
@@ -223,7 +239,7 @@ private fun StockBadge(stock: Long?) {
 
 @Suppress("DEPRECATION")
 @Composable
-private fun ProductDetail(product: CatalogProduct, page: CatalogCodePage?, loading: Boolean, error: String?, detailsError: String?, onMore: () -> Unit) {
+private fun ProductDetail(product: CatalogProduct, page: CatalogCodePage?, loading: Boolean, error: String?, detailsError: String?, noveltyError: String? = null, onMore: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         CatalogCard {
@@ -284,6 +300,7 @@ private fun ProductDetail(product: CatalogProduct, page: CatalogCodePage?, loadi
                 Text("Categoría: ${product.category ?: "No registrada"}", color = Muted, style = MaterialTheme.typography.bodySmall)
                 Text("Marca: ${product.brand ?: "No registrada"}", color = Muted, style = MaterialTheme.typography.bodySmall)
                 detailsError?.let { Text(it, color = Red, style = MaterialTheme.typography.bodySmall) }
+                noveltyError?.let { Text("No se pudo guardar la revisión de la novedad. $it", color = Red, style = MaterialTheme.typography.bodySmall) }
             }
         }
         Spacer(Modifier.height(10.dp))

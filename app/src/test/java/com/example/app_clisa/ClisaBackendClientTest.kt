@@ -194,4 +194,21 @@ class ClisaBackendClientTest {
         repeat(2) { val request = server.takeRequest(); assertEquals("GET", request.method); assertEquals("/v1/admin/status", request.path) }
         assertEquals(3, server.requestCount)
     }
+    @Test fun categoryNoveltyReadKeepsAuthenticatedResponseValidation() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"schemaVersion":1,"pendingCategoryIds":["cat-a"]}"""))
+        assertEquals(setOf("cat-a"), client().pendingCategoryNovelties(listOf("cat-a", "cat-b")))
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/v1/admin/product-novelties?categoryId=cat-a&categoryId=cat-b", request.path)
+        assertEquals("Bearer cached-token", request.getHeader("Authorization"))
+        assertEquals(1, server.requestCount)
+    }
+    @Test fun categoryNoveltyReadDoesNotRetryTransientBackendFailure() {
+        server.enqueue(MockResponse().setResponseCode(503))
+        rejects(BackendProblem.UNAVAILABLE) { client().pendingCategoryNovelties(listOf("cat-a")) }
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertTrue(request.path!!.startsWith("/v1/admin/product-novelties?categoryId=cat-a"))
+        assertEquals(1, server.requestCount)
+    }
 }

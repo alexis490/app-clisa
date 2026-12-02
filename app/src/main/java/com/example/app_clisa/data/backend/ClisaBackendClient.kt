@@ -4,6 +4,8 @@ import com.example.app_clisa.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,7 +36,7 @@ internal class BackendFailure(val problem: BackendProblem, detail: String? = nul
 internal data class BackendProposal(val operations: Int, val sourcePlanId: String)
 internal data class ExcelFormatCheck(val detected: Set<String>, val ready: Boolean)
 
-/** No write/execution methods. Tokens are memory-only, bound to a UID and never redirected or logged. */
+/** Inventory writes stay backend-only; review acknowledgments touch only per-user novelty records. */
 internal class ClisaBackendClient(
     private val session: BackendSession,
     baseUrl: String = BuildConfig.BACKEND_BASE_URL,
@@ -44,6 +46,8 @@ internal class ClisaBackendClient(
     val currentUid: String? get() = session.currentUid()
     private val base = baseUrl.toHttpUrl().also { require(it.isHttps && it.username.isEmpty() && it.password.isEmpty() && it.encodedPath == "/" && it.query == null && it.fragment == null) }
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    private val categoryNoveltyHttp = http.newBuilder().connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS).callTimeout(11, TimeUnit.SECONDS).build()
     private val waking = http.newBuilder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(110, TimeUnit.SECONDS).callTimeout(120, TimeUnit.SECONDS).build()
     private fun sameUser(uid: String) { if (session.currentUid() != uid) throw BackendFailure(BackendProblem.SESSION) }
     suspend fun health() {
@@ -64,7 +68,13 @@ internal class ClisaBackendClient(
         val uid = session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
         health(); sameUser(uid); status(uid, allowAutomatic = true); return uid
     }
-    private suspend fun protected(path: String, uid: String, body: RequestBody? = null): JSONObject {
+    private suspend fun protected(
+        path: String,
+        uid: String,
+        body: RequestBody? = null,
+        requestClient: OkHttpClient = http,
+        retryTransientRead: Boolean = true
+    ): JSONObject {
         var refresh = false
         var retriedRead = false
         while (true) {
@@ -74,17 +84,17 @@ internal class ClisaBackendClient(
             val builder = Request.Builder().url(base.resolve(path)!!).header("Authorization", "Bearer ${credential.token}")
             val request = if (body == null) builder.get().build() else builder.post(body).build()
             try {
-                val result = response(http, request, MAX_CONTRACT_BYTES)
+                val result = response(requestClient, request, MAX_CONTRACT_BYTES)
                 sameUser(uid); return result
             } catch (e: BackendHttpFailure) {
                 sameUser(uid)
                 if (e.status == 401 && !refresh) { refresh = true; continue }
                 val problem = problemFor(e.status)
-                if (body == null && !retriedRead && problem in transientProblems) { retriedRead = true; delay(1500); continue }
+                if (body == null && retryTransientRead && !retriedRead && problem in transientProblems) { retriedRead = true; delay(1500); continue }
                 throw BackendFailure(problem)
             } catch (e: BackendFailure) {
                 sameUser(uid)
-                if (body == null && !retriedRead && e.problem in transientProblems) { retriedRead = true; delay(1500); continue }
+                if (body == null && retryTransientRead && !retriedRead && e.problem in transientProblems) { retriedRead = true; delay(1500); continue }
                 throw e
             }
         }
@@ -159,6 +169,54 @@ internal class ClisaBackendClient(
         validateAutomaticJob(result)
         if (result.optString("id") != id) throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
         return result
+    }
+    suspend fun pendingProductNovelties(productIds: List<String>): Set<String> {
+        require(productIds.size <= 30 && productIds.distinct().size == productIds.size && productIds.all { it.isNotBlank() && '/' !in it })
+        if (productIds.isEmpty()) return emptySet()
+        val uid=session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
+        val builder=base.newBuilder().addPathSegments("v1/admin/product-novelties")
+        productIds.forEach { builder.addQueryParameter("productId",it) }
+        val url=builder.build()
+        val value=protected(url.encodedPath.removePrefix("/")+"?"+url.encodedQuery,uid)
+        val returned=value.optJSONArray("pendingProductIds") ?: throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        if(value.optInt("schemaVersion")!=1 || returned.length()>productIds.size) throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        val result=(0 until returned.length()).map { returned.optString(it) }
+        if(result.any { it !in productIds } || result.distinct().size!=result.size) throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        return result.toSet()
+    }
+    suspend fun pendingCategoryNovelties(categoryIds: List<String>): Set<String> {
+        require(categoryIds.size <= 30 && categoryIds.distinct().size == categoryIds.size && categoryIds.all { it.isNotBlank() && '/' !in it })
+        if (categoryIds.isEmpty()) return emptySet()
+        val uid=session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
+        val builder=base.newBuilder().addPathSegments("v1/admin/product-novelties")
+        categoryIds.forEach { builder.addQueryParameter("categoryId",it) }
+        val url=builder.build()
+        val value = try {
+            withTimeout(CATEGORY_NOVELTY_TIMEOUT_MILLIS) {
+                protected(url.encodedPath.removePrefix("/")+"?"+url.encodedQuery, uid,
+                    requestClient = categoryNoveltyHttp, retryTransientRead = false)
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw BackendFailure(BackendProblem.TIMEOUT, "El servicio de novedades tardó demasiado. Las categorías siguen disponibles.")
+        } catch (e: BackendFailure) {
+            if (e.problem == BackendProblem.TIMEOUT)
+                throw BackendFailure(e.problem, "El servicio de novedades tardó demasiado. Las categorías siguen disponibles.")
+            throw e
+        }
+        val returned=value.optJSONArray("pendingCategoryIds") ?: throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        if(value.optInt("schemaVersion")!=1 || returned.length()>categoryIds.size) throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        val result=(0 until returned.length()).map { returned.optString(it) }
+        if(result.any { it !in categoryIds } || result.distinct().size!=result.size) throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        return result.toSet()
+    }
+    suspend fun markProductNoveltyReviewed(productId: String): Boolean {
+        require(productId.isNotBlank() && '/' !in productId)
+        val uid=session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
+        val url=base.newBuilder().addPathSegments("v1/admin/product-novelties").addPathSegment(productId).addPathSegment("reviewed").build()
+        val value=protected(url.encodedPath.removePrefix("/"),uid,ByteArray(0).toRequestBody(null))
+        if(value.optInt("schemaVersion")!=1 || value.optString("productId")!=productId || value.opt("reviewed") !is Boolean)
+            throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        return value.getBoolean("reviewed")
     }
     suspend fun importExportPage(id: String, section: String, offset: Int): JSONObject {
         require(id.matches(Regex("[0-9a-f-]{36}")) && section in setOf("products", "issues") && offset in 0..5000)
@@ -281,12 +339,13 @@ internal class ClisaBackendClient(
     private class BackendHttpFailure(val status: Int) : Exception()
     companion object {
         private val transientProblems = setOf(BackendProblem.TIMEOUT, BackendProblem.UNAVAILABLE, BackendProblem.NETWORK)
+        private const val CATEGORY_NOVELTY_TIMEOUT_MILLIS = 12_000L
         const val MAX_EXCEL_BYTES = 25L * 1024 * 1024
         const val MAX_CONTRACT_BYTES = 8 * 1024 * 1024
         fun problemFor(status: Int): BackendProblem = when (status) {
             401 -> BackendProblem.SESSION; 403 -> BackendProblem.FORBIDDEN; 413 -> BackendProblem.TOO_LARGE
             400, 415, 422 -> BackendProblem.INVALID_SOURCE; 429 -> BackendProblem.RATE_LIMIT
-            408, 504 -> BackendProblem.TIMEOUT; 503 -> BackendProblem.UNAVAILABLE; 409 -> BackendProblem.BUSY
+            408, 504 -> BackendProblem.TIMEOUT; 503, 404 -> BackendProblem.UNAVAILABLE; 409 -> BackendProblem.BUSY
             else -> BackendProblem.UNSAFE_RESPONSE
         }
     }

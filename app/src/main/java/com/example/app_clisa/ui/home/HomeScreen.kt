@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.home
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
@@ -67,6 +69,7 @@ private enum class Feature(val title: String, val description: String, val accen
 fun HomeScreen(onSignOut: () -> Unit, onRefresh: ((() -> Unit) -> Unit) = { it() }, onRegister: () -> Unit = {}, userName: String = "Alexis", authenticated: Boolean = false, onRecords: () -> Unit = {}, onProducts: () -> Unit = {}, onUsers: () -> Unit = {}, onReports: () -> Unit = {}, role: String? = null) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("home", view) }
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
         val oldStatus = controller?.isAppearanceLightStatusBars
@@ -88,16 +91,35 @@ fun HomeScreen(onSignOut: () -> Unit, onRefresh: ((() -> Unit) -> Unit) = { it()
     var refreshKey by remember { mutableIntStateOf(0) }
     DisposableEffect(authenticated, now.toLocalDate(), refreshKey) {
         liveCount = null
+        val firstServerSnapshot = if (authenticated) PerformanceMetrics.begin("home", "today_records_listener_first_server_snapshot") else null
+        var serverSnapshotReported = false
+        var contentReported = false
         val start = now.toLocalDate().atStartOfDay(ZoneId.of("America/Lima"))
         val listener = if (authenticated) FirebaseFirestore.getInstance().collection("registros")
             .whereGreaterThanOrEqualTo("fechaHora", Timestamp(Date.from(start.toInstant())))
             .whereLessThan("fechaHora", Timestamp(Date.from(start.plusDays(1).toInstant())))
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
-                liveCount = if (error == null && snapshot != null && !snapshot.metadata.isFromCache) snapshot.documents.count {
-                    it.getString("tipo") == "SALIDA" && it.getString("estado") == "COMPLETADO"
+                if (!serverSnapshotReported && (error != null || (snapshot != null && !snapshot.metadata.isFromCache))) {
+                    firstServerSnapshot?.end(error == null)
+                    serverSnapshotReported = true
+                }
+                liveCount = if (error == null && snapshot != null && !snapshot.metadata.isFromCache) {
+                    val count = PerformanceMetrics.measureLocal("home", "today_records_counter_processing") {
+                        snapshot.documents.count { it.getString("tipo") == "SALIDA" && it.getString("estado") == "COMPLETADO" }
+                    }
+                    if (!contentReported) {
+                        PerformanceMetrics.contentReady("home", "today_records_count")
+                        contentReported = true
+                    }
+                    count
                 } else null
             } else null
-        onDispose { listener?.remove() }
+        val listenerMetrics = if (listener != null) PerformanceMetrics.listenerOpened("home", "today_records") else null
+        onDispose {
+            listener?.remove()
+            listenerMetrics?.close()
+            if (!serverSnapshotReported) firstServerSnapshot?.end(false)
+        }
     }
     LaunchedEffect(Unit) {
         while (true) {

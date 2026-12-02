@@ -29,14 +29,18 @@ class ProductCatalog {
         FirestoreAccess.requireModule(AppModule.PRODUCTS)
         var query = db.collection("categorias").whereEqualTo("activo", true).limit(20)
         if (after != null) query = query.startAfter(after)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        return CategoryPage(documents.map { CatalogCategory(it.id, it.text("nombre") ?: it.id, it.text("descripcion")) },
+        val documents = PerformanceMetrics.measure("products", "categories_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val categories = PerformanceMetrics.measureLocal("products", "categories_mapping") {
+            documents.map { CatalogCategory(it.id, it.text("nombre") ?: it.id, it.text("descripcion")) }
+        }
+        return CategoryPage(categories,
             documents.lastOrNull(), documents.size == 20)
     }
     suspend fun categoryCount(): Long {
         FirestoreAccess.requireModule(AppModule.PRODUCTS)
-        return db.collection("categorias").whereEqualTo("activo", true)
-        .count().get(AggregateSource.SERVER).inventoryAwait().count
+        return PerformanceMetrics.measure("products", "categories_count_query") {
+            db.collection("categorias").whereEqualTo("activo", true).count().get(AggregateSource.SERVER).inventoryAwait().count
+        }
     }
 
     private fun categoryQuery(categoryId: String, filter: CatalogStockFilter): Query {
@@ -51,14 +55,17 @@ class ProductCatalog {
         FirestoreAccess.requireModule(AppModule.PRODUCTS)
         var query = categoryQuery(categoryId, filter).limit(20)
         if (after != null) query = query.startAfter(after)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        return CatalogPage(documents.map { it.product() }, documents.lastOrNull(), documents.size == 20)
+        val documents = PerformanceMetrics.measure("products", "category_products_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val products = PerformanceMetrics.measureLocal("products", "category_products_mapping") { documents.map { it.product() } }
+        return CatalogPage(products, documents.lastOrNull(), documents.size == 20)
     }
     suspend fun categoryCounts(categoryId: String): CategoryCounts {
         FirestoreAccess.requireModule(AppModule.PRODUCTS)
-        suspend fun count(filter: CatalogStockFilter) = categoryQuery(categoryId, filter)
-            .count().get(AggregateSource.SERVER).inventoryAwait().count
-        return CategoryCounts(count(CatalogStockFilter.ALL), count(CatalogStockFilter.WITH_STOCK), count(CatalogStockFilter.WITHOUT_STOCK))
+        suspend fun count(filter: CatalogStockFilter, name: String) = PerformanceMetrics.measure("products", "category_count_$name") {
+            categoryQuery(categoryId, filter).count().get(AggregateSource.SERVER).inventoryAwait().count
+        }
+        return CategoryCounts(count(CatalogStockFilter.ALL, "all"), count(CatalogStockFilter.WITH_STOCK, "with_stock"),
+            count(CatalogStockFilter.WITHOUT_STOCK, "without_stock"))
     }
 
     suspend fun details(product: CatalogProduct): CatalogDetails {
@@ -68,7 +75,9 @@ class ProductCatalog {
             val key = collection to referenceId
             if (referenceNames.containsKey(key)) return referenceNames[key]
             return try {
-                val document = db.collection(collection).document(referenceId).get(Source.SERVER).inventoryAwait()
+                val document = PerformanceMetrics.measure("products", "reference_${collection}_query") {
+                    db.collection(collection).document(referenceId).get(Source.SERVER).inventoryAwait()
+                }
                 val value = document.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() }
                 referenceNames[key] = value
                 value
@@ -85,10 +94,14 @@ class ProductCatalog {
             errors.takeIf { it.isNotEmpty() }?.joinToString("\n"))
     }
     suspend fun product(id: String): CatalogProduct? {
-        val document = db.collection("productos").document(id).get(Source.SERVER).inventoryAwait()
-        return if (document.exists()) document.product() else null
+        val document = PerformanceMetrics.measure("products", "product_by_id_query") {
+            db.collection("productos").document(id).get(Source.SERVER).inventoryAwait()
+        }
+        return PerformanceMetrics.measureLocal("products", "product_document_mapping") { if (document.exists()) document.product() else null }
     }
-    suspend fun count(withStock: Boolean): Long = stockQuery(withStock).count().get(AggregateSource.SERVER).inventoryAwait().count
+    suspend fun count(withStock: Boolean): Long = PerformanceMetrics.measure("products", if (withStock) "stock_count_query" else "no_stock_count_query") {
+        stockQuery(withStock).count().get(AggregateSource.SERVER).inventoryAwait().count
+    }
     private fun stockQuery(withStock: Boolean): Query = if (withStock)
         db.collection("productos").whereGreaterThan("stock", 0).orderBy("stock")
     else db.collection("productos").whereEqualTo("stock", 0).orderBy(FieldPath.documentId())
@@ -97,8 +110,9 @@ class ProductCatalog {
         FirestoreAccess.requireModule(AppModule.PRODUCTS)
         var query = stockQuery(withStock).limit(25)
         if (after != null) query = query.startAfter(after)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        return CatalogPage(documents.map { it.product() }, documents.lastOrNull(), documents.size == 25)
+        val documents = PerformanceMetrics.measure("products", "products_page_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val products = PerformanceMetrics.measureLocal("products", "products_page_mapping") { documents.map { it.product() } }
+        return CatalogPage(products, documents.lastOrNull(), documents.size == 25)
     }
 
     suspend fun search(raw: String, after: CatalogSearchPage? = null): CatalogSearchPage {
@@ -110,18 +124,25 @@ class ProductCatalog {
         searchPages[key]?.takeIf { now - it.first < 120_000 }?.let { return it.second }
         // Verify full coverage once per visit/TTL: never silently hide unindexed products.
         if (indexReadyAt == 0L || now - indexReadyAt >= 120_000) {
-            val total = db.collection("productos").count().get(AggregateSource.SERVER).inventoryAwait().count
-            val indexed = db.collection("productos").whereEqualTo("busquedaVersion", ProductSearch.VERSION)
-                .count().get(AggregateSource.SERVER).inventoryAwait().count
+            val total = PerformanceMetrics.measure("products", "search_coverage_total_count") {
+                db.collection("productos").count().get(AggregateSource.SERVER).inventoryAwait().count
+            }
+            val indexed = PerformanceMetrics.measure("products", "search_coverage_indexed_count") {
+                db.collection("productos").whereEqualTo("busquedaVersion", ProductSearch.VERSION)
+                    .count().get(AggregateSource.SERVER).inventoryAwait().count
+            }
             indexReady = total == indexed
             indexReadyAt = now
         }
         check(indexReady) { "La búsqueda por cualquier palabra necesita completar el índice de productos. El catálogo y los filtros de stock siguen disponibles." }
         var query = db.collection("productos").whereArrayContains("busquedaTrigramas", ProductSearch.anchor(term)).limit(25)
         if (after?.cursor != null) query = query.startAfter(after.cursor)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        val page = CatalogSearchPage(documents.map { it.product() }.filter { ProductSearch.matches(it.name, it.code, term) },
+        val documents = PerformanceMetrics.measure("products", "product_search_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val page = PerformanceMetrics.measureLocal("products", "product_search_mapping_filter") {
+            documents.map { it.product() }.filter { ProductSearch.matches(it.name, it.code, term) }
+        }.let { products -> CatalogSearchPage(products,
             documents.lastOrNull(), documents.size == 25)
+        }
         if (searchPages.size >= 32) searchPages.remove(searchPages.keys.first())
         searchPages[key] = System.currentTimeMillis() to page
         return page
@@ -131,9 +152,11 @@ class ProductCatalog {
         var query = db.collection("existencias").whereEqualTo("productoId", productId)
             .whereEqualTo("estado", "DISPONIBLE").limit(25)
         if (after != null) query = query.startAfter(after)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        return CatalogCodePage(documents.filter { (it.getLong("cantidad") ?: 0) > 0 }
-            .mapNotNull { it.getString("codigo") }.distinct(), documents.lastOrNull(), documents.size == 25)
+        val documents = PerformanceMetrics.measure("products", "available_codes_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val codes = PerformanceMetrics.measureLocal("products", "available_codes_mapping") {
+            documents.filter { (it.getLong("cantidad") ?: 0) > 0 }.mapNotNull { it.getString("codigo") }.distinct()
+        }
+        return CatalogCodePage(codes, documents.lastOrNull(), documents.size == 25)
     }
 
     private fun DocumentSnapshot.product() = CatalogProduct(id, getString("codigo") ?: id,

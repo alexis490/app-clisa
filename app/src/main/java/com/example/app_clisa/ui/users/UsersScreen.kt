@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.users
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -46,6 +48,7 @@ private val Background = Color(0xFF020E21)
 @Composable
 fun UsersScreen(onBack: () -> Unit, authenticated: Boolean) {
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("users", view) }
     val context = LocalContext.current
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
@@ -78,14 +81,18 @@ fun UsersScreen(onBack: () -> Unit, authenticated: Boolean) {
     LaunchedEffect(authenticated, filter, reload) {
         if (!authenticated) return@LaunchedEffect
         loading = true; error = null; page = null
+        val initialLoad = PerformanceMetrics.begin("users", "initial_panel_load")
+        var initialLoadSucceeded = false
         try {
             val current = repository.access()
             access = current
             page = repository.page(current, filter)
+            PerformanceMetrics.contentReady("users", "first_user_page")
             if (counts == null) counts = repository.counts(current)
+            initialLoadSucceeded = true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = inventoryError(e) }
-        finally { loading = false }
+        finally { loading = false; initialLoad.end(initialLoadSucceeded) }
     }
     LaunchedEffect(ProductSearch.normalize(query)) { delay(350); appliedQuery = ProductSearch.normalize(query) }
     fun more() {

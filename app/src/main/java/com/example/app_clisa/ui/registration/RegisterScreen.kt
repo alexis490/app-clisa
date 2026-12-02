@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.registration
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -72,6 +74,7 @@ fun RegisterScreen(onBack: () -> Unit, demo: Boolean = false) {
 private fun RegisterContent(onBack: () -> Unit, demo: Boolean) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("register_scan", view) }
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
         val oldStatus = controller?.isAppearanceLightStatusBars
@@ -91,9 +94,16 @@ private fun RegisterContent(onBack: () -> Unit, demo: Boolean) {
     LaunchedEffect(demo, reload) {
         if (!demo) {
             live = InventoryData()
-            try { live = remote.loadReferenceData(refreshCredentials = reload > 0) }
+            val load = PerformanceMetrics.begin("register_scan", "initial_reference_data_load")
+            var succeeded = false
+            try {
+                live = remote.loadReferenceData(refreshCredentials = reload > 0)
+                PerformanceMetrics.contentReady("register_scan", "stores_and_receivers")
+                succeeded = true
+            }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { live = InventoryData(loading = false, error = inventoryError(e)) }
+            finally { load.end(succeeded) }
         }
     }
     var input by rememberSaveable { mutableStateOf("") }

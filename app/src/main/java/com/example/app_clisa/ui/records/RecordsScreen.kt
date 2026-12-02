@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.records
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -25,16 +27,19 @@ import androidx.core.view.WindowCompat
 import com.example.app_clisa.ui.registration.RegisterIcon
 import com.example.app_clisa.ui.registration.RegistrationBanner
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.text.NumberFormat
 import java.util.Locale
 import com.example.app_clisa.data.*
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Job
 import androidx.compose.ui.platform.testTag
 
 private val White = Color(0xFFF1F5FF)
@@ -60,6 +65,7 @@ internal data class ExitRecord(
 fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = null) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("records", view) }
     DisposableEffect(view) {
         val controller = (context as? Activity)?.let { WindowCompat.getInsetsController(it.window, view) }
         val oldStatus = controller?.isAppearanceLightStatusBars
@@ -71,20 +77,38 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
             oldNavigation?.let { controller.isAppearanceLightNavigationBars = it }
         }
     }
-    var records by remember { mutableStateOf(emptyList<ExitRecord>()) }
+    val db = remember { FirebaseFirestore.getInstance() }
+    var pages by remember { mutableStateOf(emptyList<RecordsPage>()) }
+    var pageIndex by remember { mutableIntStateOf(0) }
+    var totalCandidates by remember { mutableStateOf<Long?>(null) }
+    var countedFilterKey by remember { mutableStateOf("") }
+    var receiverOptions by remember { mutableStateOf(emptyList<String>()) }
+    var loading by remember { mutableStateOf(false) }
     var confirmed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
-    var date by rememberSaveable { mutableStateOf("") }
-    var product by rememberSaveable { mutableStateOf("") }
+    val dateFilterSaver = remember {
+        androidx.compose.runtime.saveable.Saver<RecordDateFilter, List<String>>(
+            save = { listOf(it.period.name, it.start?.toString().orEmpty(), it.end?.toString().orEmpty()) },
+            restore = { saved -> RecordDateFilter(RecordPeriod.valueOf(saved[0]), saved[1].ifBlank { null }?.let(java.time.LocalDate::parse), saved[2].ifBlank { null }?.let(java.time.LocalDate::parse)) }
+        )
+    }
+    var dateFilter by rememberSaveable(stateSaver = dateFilterSaver) { mutableStateOf(RecordDateFilter()) }
     var receiver by rememberSaveable { mutableStateOf("") }
+    var newestFirst by rememberSaveable { mutableStateOf(true) }
+    var dateDialogOpen by remember { mutableStateOf(false) }
+    var receiverDialogOpen by remember { mutableStateOf(false) }
+    var pageMenuOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var confirmation by remember { mutableStateOf<ExitRecord?>(null) }
     var formalizing by remember { mutableStateOf(false) }
     var formalizationError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(authenticated, role) { if (!authenticated || !TransferFormalization.authorized(role)) confirmation = null }
+    val page = pages.getOrNull(pageIndex)
+    val records = page?.records.orEmpty()
+    var refreshJob by remember { mutableStateOf<Job?>(null) }
     LaunchedEffect(records, confirmation?.id, formalizing) {
         val id = confirmation?.id
         if (!formalizing && id != null && records.find { it.id == id }?.formalization == FormalizationState.COMPLETED) confirmation = null
@@ -99,7 +123,9 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
                 FirestoreTransferFormalization().confirm(target.id)
                 check(FirebaseAuth.getInstance().currentUser?.uid == actor) { "La sesión cambió. Vuelve a abrir el historial." }
                 // Only a server-acknowledged transaction (or already-completed server read) changes the badge.
-                records = records.map { if (it.id == target.id) it.copy(formalization = FormalizationState.COMPLETED, confirmable = false) else it }
+                pages = pages.map { loaded -> loaded.copy(records = loaded.records.map {
+                    if (it.id == target.id) it.copy(formalization = FormalizationState.COMPLETED, confirmable = false) else it
+                }) }
                 confirmation = null
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -112,31 +138,126 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
             } finally { formalizing = false }
         }
     }
-    DisposableEffect(authenticated, retry) {
-        confirmed = false
-        error = null
-        val listener = if (authenticated) FirebaseFirestore.getInstance().collection("registros")
-            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, failure ->
-                if (failure != null) {
-                    error = if ((failure as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED)
-                        "Tu cuenta no tiene permiso para consultar los registros." else "No se pudo actualizar el historial. Revisa tu conexión."
-                } else if (snapshot != null) {
-                    confirmed = !snapshot.metadata.isFromCache
-                    records = snapshot.documents.filter {
-                        it.getString("tipo") == "SALIDA" && it.getString("estado") == "COMPLETADO"
-                    }.mapNotNull { doc ->
-                        if (doc.metadata.hasPendingWrites()) return@mapNotNull records.find { it.id == doc.id }
-                        ExitRecord(doc.id, doc.getString("nombreProducto") ?: "Producto sin nombre", doc.getString("codigoProducto").orEmpty(),
-                            doc.getLong("cantidad") ?: 0, doc.getString("registradoPorNombre") ?: "No registrado",
-                            doc.getString("recibidoPor") ?: "No registrado", doc.getString("tiendaDestinoNombre") ?: "No registrada",
-                            doc.getString("codigoExistencia").orEmpty(), doc.getTimestamp("fechaHora")?.toDate()?.toInstant(),
-                            doc.getString("estadoPago"), doc.getString("observaciones"),
-                            TransferFormalization.state(doc.data.orEmpty()), TransferFormalization.confirmable(doc.data.orEmpty()))
-                    }.sortedWith(compareByDescending<ExitRecord> { it.time ?: Instant.MIN }.thenBy { it.id })
-                    error = null
+    val pageWatchKey = page?.watchedStarts?.map { it?.id ?: "@first" }.orEmpty()
+    DisposableEffect(authenticated, dateFilter, receiver, query, pageIndex, page?.ascending, page?.startCursor?.id, pageWatchKey) {
+        val watchedPage = pages.getOrNull(pageIndex)
+        if (!authenticated || watchedPage == null) return@DisposableEffect onDispose { }
+        val watchedPageIndex = pageIndex
+        var active = true
+        val firstEvents = MutableList(watchedPage.watchedStarts.size) { true }
+        val subscriptions = watchedPage.watchedStarts.mapIndexed { index, startAfter ->
+            val registration = recordPageListenerQuery(db, dateFilter, receiver, watchedPage.ascending, startAfter)
+                .addSnapshotListener { _, failure ->
+                    if (failure != null) {
+                        error = when ((failure as? FirebaseFirestoreException)?.code) {
+                            FirebaseFirestoreException.Code.PERMISSION_DENIED -> "Tu cuenta no tiene permiso para consultar los registros."
+                            FirebaseFirestoreException.Code.FAILED_PRECONDITION -> "Firestore requiere un índice para esta combinación de filtros."
+                            else -> "No se pudo actualizar el historial. Revisa tu conexión."
+                        }
+                    } else if (firstEvents[index]) firstEvents[index] = false
+                    else {
+                        refreshJob?.cancel()
+                        refreshJob = scope.launch {
+                            delay(120)
+                            try {
+                                val updated = fetchRecordsPage(db, dateFilter, receiver, query, watchedPage.startCursor,
+                                    watchedPage.ascending, watchedPage.firstIndex)
+                                if (active && pageIndex == watchedPageIndex && updated.startCursor?.id == watchedPage.startCursor?.id) {
+                                    pages = pages.mapIndexed { pageNumber, saved -> if (pageNumber == watchedPageIndex) updated else saved }
+                                    totalCandidates = runCatching { countRecordCandidates(db, dateFilter, receiver) }.getOrNull()
+                                    error = null
+                                }
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { if (active) error = "No se pudo actualizar el historial. Revisa tu conexión." }
+                        }
+                    }
                 }
-            } else null
-        onDispose { listener?.remove() }
+            registration to PerformanceMetrics.listenerOpened("records", "watched_page")
+        }
+        onDispose {
+            active = false
+            subscriptions.forEach { (registration, metrics) -> registration.remove(); metrics?.close() }
+            refreshJob?.cancel()
+        }
+    }
+    LaunchedEffect(authenticated, retry, dateFilter, receiver) {
+        val filterKey = "$dateFilter|$receiver"
+        countedFilterKey = ""
+        totalCandidates = null
+        if (authenticated) {
+            try { totalCandidates = countRecordCandidates(db, dateFilter, receiver) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { totalCandidates = null }
+            finally { countedFilterKey = filterKey }
+        }
+    }
+    LaunchedEffect(authenticated) {
+        if (!authenticated) { receiverOptions = emptyList(); return@LaunchedEffect }
+        runCatching {
+            val documents = PerformanceMetrics.measure("records", "receiver_options_query") {
+                db.collection("receptores").whereEqualTo("tiendaId", "toqen").get().inventoryAwait().documents
+            }
+            PerformanceMetrics.measureLocal("records", "receiver_options_mapping_sort") {
+                documents.mapNotNull { it.getString("nombre")?.trim()?.takeIf(String::isNotEmpty) }.distinct().sorted()
+            }
+        }.onSuccess { receiverOptions = it }
+    }
+    LaunchedEffect(authenticated, retry, query, dateFilter, receiver, newestFirst) {
+        pages = emptyList(); pageIndex = 0; confirmed = false; error = null
+        if (!authenticated) return@LaunchedEffect
+        loading = true
+        val firstPageSpan = PerformanceMetrics.begin("records", "initial_first_page_load")
+        var firstPageSucceeded = false
+        try {
+            PerformanceMetrics.measure("records", "initial_result_delay") { delay(250) }
+            val filterKey = "$dateFilter|$receiver"
+            if (!newestFirst) snapshotFlow { countedFilterKey }.first { it == filterKey }
+            val firstIndex = if (newestFirst) 0 else maxOf(0, (totalCandidates ?: 0L).toInt() - RECORDS_PER_PAGE)
+            val first = fetchRecordsPage(db, dateFilter, receiver, query, null, ascending = !newestFirst, firstIndex = firstIndex)
+            pages = listOf(first)
+            confirmed = true
+            PerformanceMetrics.contentReady("records", "first_records_page")
+            firstPageSucceeded = true
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            error = when ((e as? FirebaseFirestoreException)?.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED -> "Tu cuenta no tiene permiso para consultar los registros."
+                FirebaseFirestoreException.Code.FAILED_PRECONDITION -> "Firestore requiere un índice para esta combinación de filtros."
+                else -> "No se pudo actualizar el historial. Revisa tu conexión."
+            }
+        } finally { loading = false; firstPageSpan.end(firstPageSucceeded) }
+    }
+    fun loadAdjacentPage() {
+        val current = pages.getOrNull(pageIndex) ?: return
+        if (!current.hasMore || loading) return
+        loading = true
+        scope.launch {
+            try {
+                val next = fetchRecordsPage(db, dateFilter, receiver, query, current.cursor, current.ascending, current.firstIndex)
+                val nextIndex = if (current.ascending) maxOf(0, current.firstIndex - next.records.size)
+                    else current.firstIndex + current.records.size
+                pages = pages.take(pageIndex + 1) + next.copy(firstIndex = nextIndex)
+                pageIndex++
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                error = when ((e as? FirebaseFirestoreException)?.code) {
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> "Tu cuenta no tiene permiso para consultar los registros."
+                    FirebaseFirestoreException.Code.FAILED_PRECONDITION -> "Firestore requiere un índice para esta combinación de filtros."
+                    else -> "No se pudo actualizar el historial. Revisa tu conexión."
+                }
+            } finally { loading = false }
+        }
+    }
+    fun showMoreRecent() {
+        if (page == null) return
+        if (page.ascending) {
+            if (page.hasMore) loadAdjacentPage()
+        } else if (pageIndex > 0) pageIndex--
+    }
+    fun showMoreOlder() {
+        if (page == null) return
+        if (page.ascending) { if (pageIndex > 0) pageIndex-- }
+        else if (page.hasMore) loadAdjacentPage()
     }
     fun leave() { if (selectedId != null) selectedId = null else onBack() }
     BackHandler { leave() }
@@ -166,7 +287,7 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
                         Text(message, color = Muted, modifier = Modifier.padding(horizontal = 16.dp))
                         TextButton(onClick = { retry++ }) { Text("Reintentar") }
                     }
-                    if (!confirmed && error == null) Text(if (records.isEmpty()) "Conectando con Firestore…" else "Datos guardados en caché. Esperando actualización…", color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                    if ((!confirmed || loading) && error == null) Text(if (loading && records.isNotEmpty()) "Actualizando registros…" else "Conectando con Firestore…", color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                     if (selectedId != null) {
                         val record = records.find { it.id == selectedId }
                         if (record != null) RecordDetail(record)
@@ -175,15 +296,54 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
                         OutlinedTextField(query, { query = it }, placeholder = { Text("Buscar por código, producto o usuario…", style = MaterialTheme.typography.bodySmall) },
                             leadingIcon = { RegisterIcon("search", Muted, null) }, singleLine = true, shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp), textStyle = MaterialTheme.typography.bodyMedium)
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            RecordFilter("Fecha", "calendar", date, records.map { it.day }.filter { it.isNotBlank() }.distinct().sortedDescending(), Modifier.weight(1f)) { date = it }
-                            RecordFilter("Producto", "product", product, records.map { it.product }.distinct().sorted(), Modifier.weight(1f)) { product = it }
-                            RecordFilter("Receptor", "user", receiver, records.map { it.receiver }.distinct().sorted(), Modifier.weight(1f)) { receiver = it }
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { dateDialogOpen = true }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (dateFilter.period == RecordPeriod.ALL) Border else Blue),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = White)) {
+                                RegisterIcon("calendar", if (dateFilter.period == RecordPeriod.ALL) Muted else Color(0xFF009EFF), null, 18.dp)
+                                val displayedPeriod = if (dateFilter.period == RecordPeriod.CUSTOM) {
+                                    val formatter = DateTimeFormatter.ofPattern("dd/MM")
+                                    "${dateFilter.start?.format(formatter)}–${dateFilter.end?.format(formatter)}"
+                                } else dateFilter.period.label
+                                Spacer(Modifier.width(5.dp)); Text(displayedPeriod, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                RegisterIcon("down", White, null, 12.dp)
+                            }
+                            OutlinedButton(onClick = { receiverDialogOpen = true }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (receiver.isEmpty()) Border else Blue),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = White)) {
+                                RegisterIcon("user", if (receiver.isEmpty()) Muted else Color(0xFF009EFF), null, 18.dp)
+                                Spacer(Modifier.width(5.dp)); Text(receiver.ifBlank { "Receptor" }, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                RegisterIcon("down", White, null, 12.dp)
+                            }
                         }
-                        val filtered = records.filter { it.matches(query) && (date.isEmpty() || it.day == date) && (product.isEmpty() || it.product == product) && (receiver.isEmpty() || it.receiver == receiver) }
-                        if (filtered.isEmpty() && confirmed && error == null) EmptyMessage(if (records.isEmpty()) "Aún no hay salidas registradas.\nCuando guardes una salida, aparecerá aquí." else "No hay registros que coincidan con la búsqueda o los filtros.")
+                        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                TextButton(onClick = { pageMenuOpen = true }, enabled = page != null) {
+                                    val firstShown = if (records.isEmpty()) 0 else (page?.firstIndex ?: 0) + 1
+                                    val lastShown = (page?.firstIndex ?: 0) + records.size
+                                    val total = totalCandidates?.let {
+                                        val formatted = NumberFormat.getIntegerInstance(locale).format(it)
+                                        if (query.isNotBlank()) "~$formatted aprox." else formatted
+                                    } ?: "…"
+                                    Text("$firstShown-$lastShown de $total", color = White, style = MaterialTheme.typography.bodySmall)
+                                }
+                                DropdownMenu(expanded = pageMenuOpen, onDismissRequest = { pageMenuOpen = false }) {
+                                    DropdownMenuItem(text = { Text("Más recientes") }, onClick = { pageMenuOpen = false; if (!newestFirst) newestFirst = true })
+                                    DropdownMenuItem(text = { Text("Más antiguos") }, onClick = { pageMenuOpen = false; if (newestFirst) newestFirst = false })
+                                }
+                            }
+                            IconButton(onClick = ::showMoreRecent, enabled = page != null && (if (page!!.ascending) page.hasMore else pageIndex > 0)) {
+                                RegisterIcon("back", White, "Registros más recientes")
+                            }
+                            IconButton(onClick = ::showMoreOlder, enabled = page != null && (if (page!!.ascending) pageIndex > 0 else page.hasMore)) {
+                                RegisterIcon("right", White, "Registros más antiguos")
+                            }
+                        }
+                        if (records.isEmpty() && confirmed && !loading && error == null) EmptyMessage(if ((totalCandidates ?: 0L) == 0L) "Aún no hay salidas registradas.\nCuando guardes una salida, aparecerá aquí." else "No hay registros que coincidan con la búsqueda o los filtros.")
                         else LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(filtered, key = { it.id }) { record -> RecordCard(record,
+                            items(records, key = { it.id }) { record -> RecordCard(record,
                                 canConfirm = TransferFormalization.authorized(role) && record.confirmable && !formalizing,
                                 onFormalize = { confirmation = record; formalizationError = null }, onClick = { selectedId = record.id }) }
                         }
@@ -192,6 +352,12 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
             }
             confirmation?.let { target -> FormalizationDialog(target.product, target.code, formalizing, formalizationError,
                 onCancel = { if (!formalizing) { confirmation = null; formalizationError = null } }, onConfirm = ::confirmFormalization) }
+            if (dateDialogOpen) RecordDateFilterDialog(dateFilter, onDismiss = { dateDialogOpen = false }) {
+                dateFilter = it; dateDialogOpen = false
+            }
+            if (receiverDialogOpen) RecordReceiverFilterDialog(receiver, receiverOptions, onDismiss = { receiverDialogOpen = false }) {
+                receiver = it; receiverDialogOpen = false
+            }
         }
     }
 }
@@ -200,24 +366,6 @@ fun RecordsScreen(onBack: () -> Unit, authenticated: Boolean, role: String? = nu
 private fun EmptyMessage(message: String) {
     Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp), contentAlignment = Alignment.Center) {
         Text(message, color = Muted, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
-private fun RecordFilter(label: String, icon: String, value: String, options: List<String>, modifier: Modifier, onSelect: (String) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box(modifier) {
-        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, if (value.isEmpty()) Border else Blue),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = White)) {
-            RegisterIcon(icon, if (value.isEmpty()) Muted else Color(0xFF009EFF), null, 18.dp)
-            Spacer(Modifier.width(5.dp))
-            Text(label + if (value.isNotEmpty()) " •" else "", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-            RegisterIcon("down", White, null, 12.dp)
-        }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("Todos") }, onClick = { onSelect(""); expanded = false })
-            options.forEach { option -> DropdownMenuItem(text = { Text(option) }, onClick = { onSelect(option); expanded = false }) }
-        }
     }
 }
 

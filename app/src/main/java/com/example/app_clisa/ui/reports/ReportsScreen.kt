@@ -1,5 +1,7 @@
 package com.example.app_clisa.ui.reports
 
+import com.example.app_clisa.data.PerformanceMetrics
+
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -54,6 +56,7 @@ private val locale = Locale.forLanguageTag("es-PE")
 fun ReportsScreen(onBack: () -> Unit, authenticated: Boolean) {
     val context = LocalContext.current
     val view = LocalView.current
+    SideEffect { PerformanceMetrics.panelComposed("reports", view) }
     val scope = rememberCoroutineScope()
     val repository = remember { ReportRepository() }
     DisposableEffect(view) {
@@ -109,10 +112,19 @@ fun ReportsScreen(onBack: () -> Unit, authenticated: Boolean) {
         if (!authenticated) return@LaunchedEffect
         val version = ++requestVersion
         loading = true; error = null; page = null
-        try { page = repository.page(start, end) }
+        val initialLoad = PerformanceMetrics.begin("reports", "initial_panel_load")
+        var initialLoadSucceeded = false
+        try {
+            page = repository.page(start, end)
+            PerformanceMetrics.contentReady("reports", "first_report_page")
+            initialLoadSucceeded = true
+        }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = inventoryError(e) }
-        finally { if (requestVersion == version) loading = false }
+        finally {
+            if (requestVersion == version) loading = false
+            initialLoad.end(initialLoadSucceeded)
+        }
     }
     fun more() {
         val old = page ?: return
@@ -131,12 +143,12 @@ fun ReportsScreen(onBack: () -> Unit, authenticated: Boolean) {
         }
     }
     val records = page?.records.orEmpty()
-    val filtered = remember(records, filter) { ReportAnalysis.filter(records, filter) }
-    val totals = remember(filtered) { ReportAnalysis.totals(filtered) }
-    val rankedProducts = remember(filtered) { ReportAnalysis.products(filtered) }
-    val rankedUsers = remember(filtered) { ReportAnalysis.users(filtered) }
-    val stores = remember(filtered) { ReportAnalysis.stores(filtered) }
-    val buckets = remember(filtered, interval, start, end) { ReportAnalysis.dates(filtered, start, end, interval) }
+    val filtered = remember(records, filter) { PerformanceMetrics.measureLocal("reports", "filter_records") { ReportAnalysis.filter(records, filter) } }
+    val totals = remember(filtered) { PerformanceMetrics.measureLocal("reports", "calculate_totals") { ReportAnalysis.totals(filtered) } }
+    val rankedProducts = remember(filtered) { PerformanceMetrics.measureLocal("reports", "rank_products") { ReportAnalysis.products(filtered) } }
+    val rankedUsers = remember(filtered) { PerformanceMetrics.measureLocal("reports", "rank_users") { ReportAnalysis.users(filtered) } }
+    val stores = remember(filtered) { PerformanceMetrics.measureLocal("reports", "group_stores") { ReportAnalysis.stores(filtered) } }
+    val buckets = remember(filtered, interval, start, end) { PerformanceMetrics.measureLocal("reports", "build_date_buckets") { ReportAnalysis.dates(filtered, start, end, interval) } }
     val dateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy")
     MaterialTheme(colorScheme = darkColorScheme(primary = Blue, onPrimary = White, surface = Color(0xFF031A34), onSurface = White, onSurfaceVariant = Muted, outline = Border)) {
         Surface(Modifier.fillMaxSize(), color = Background) {

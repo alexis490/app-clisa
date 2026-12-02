@@ -2,6 +2,8 @@ package com.example.app_clisa.data
 
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.time.Instant
 
 data class DirectoryUser(val id: String, val name: String, val email: String, val role: String?,
@@ -18,7 +20,7 @@ class UserDirectory {
     suspend fun access(): DirectoryAccess {
         FirestoreAccess.requireModule(AppModule.USERS)
         val user = auth.currentUser ?: error("Inicia sesión para consultar usuarios.")
-        val claims = user.getIdToken(false).inventoryAwait().claims
+        val claims = PerformanceMetrics.measure("users", "access_token_claims") { user.getIdToken(false).inventoryAwait().claims }
         return DirectoryAccess(user.uid, UserManagementPolicy.canManage(claims))
     }
     private fun query(filter: UserFilter): Query = db.collection("usuarios").let {
@@ -27,14 +29,17 @@ class UserDirectory {
     suspend fun page(access: DirectoryAccess, filter: UserFilter, cursor: DocumentSnapshot? = null): UserPage {
         check(FirestoreAccess.requireModule(AppModule.USERS) == access.uid && access.canManage) { "No tienes permiso para administrar usuarios." }
         if (!access.canManage) {
-            val document = db.collection("usuarios").document(access.uid).get(Source.SERVER).inventoryAwait()
-            val user = if (document.exists()) document.user() else null
+            val document = PerformanceMetrics.measure("users", "self_page_query") {
+                db.collection("usuarios").document(access.uid).get(Source.SERVER).inventoryAwait()
+            }
+            val user = PerformanceMetrics.measureLocal("users", "user_document_mapping") { if (document.exists()) document.user() else null }
             return UserPage(listOfNotNull(user).filter { filter.state == null || it.state == filter.state }, null, false)
         }
         var request = query(filter).limit(20)
         if (cursor != null) request = request.startAfter(cursor)
-        val documents = request.get(Source.SERVER).inventoryAwait().documents
-        return UserPage(documents.map { it.user() }, documents.lastOrNull(), documents.size == 20)
+        val documents = PerformanceMetrics.measure("users", "first_page_query") { request.get(Source.SERVER).inventoryAwait().documents }
+        val users = PerformanceMetrics.measureLocal("users", "page_document_mapping") { documents.map { it.user() } }
+        return UserPage(users, documents.lastOrNull(), documents.size == 20)
     }
     suspend fun counts(access: DirectoryAccess): UserCounts {
         check(FirestoreAccess.requireModule(AppModule.USERS) == access.uid && access.canManage) { "No tienes permiso para administrar usuarios." }
@@ -42,8 +47,15 @@ class UserDirectory {
             val users = page(access, UserFilter.ALL).users
             return UserCounts(users.size.toLong(), users.count { it.state == "ACTIVO" }.toLong(), users.count { it.state == "BLOQUEADO" }.toLong())
         }
-        suspend fun count(filter: UserFilter) = query(filter).count().get(AggregateSource.SERVER).inventoryAwait().count
-        return UserCounts(count(UserFilter.ALL), count(UserFilter.ACTIVE), count(UserFilter.BLOCKED))
+        suspend fun count(filter: UserFilter, name: String) = PerformanceMetrics.measure("users", "count_$name") {
+            query(filter).count().get(AggregateSource.SERVER).inventoryAwait().count
+        }
+        return coroutineScope {
+            val all = async { count(UserFilter.ALL, "all") }
+            val active = async { count(UserFilter.ACTIVE, "active") }
+            val blocked = async { count(UserFilter.BLOCKED, "blocked") }
+            UserCounts(all.await(), active.await(), blocked.await())
+        }
     }
     suspend fun setState(userId: String, next: String): DirectoryUser {
         require(next in listOf("ACTIVO", "BLOQUEADO"))

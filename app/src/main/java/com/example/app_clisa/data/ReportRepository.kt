@@ -18,8 +18,8 @@ class ReportRepository {
             .whereLessThan("fechaHora", Timestamp(Date.from(end.plusDays(1).atStartOfDay(reportZone).toInstant())))
             .orderBy("fechaHora", Query.Direction.DESCENDING).limit(100)
         if (after != null) query = query.startAfter(after)
-        val documents = query.get(Source.SERVER).inventoryAwait().documents
-        val records = documents.mapNotNull { document ->
+        val documents = PerformanceMetrics.measure("reports", "records_page_query") { query.get(Source.SERVER).inventoryAwait().documents }
+        val records = PerformanceMetrics.measureLocal("reports", "records_document_mapping") { documents.mapNotNull { document ->
             if (document.getString("tipo") != "SALIDA" || document.getString("estado") != "COMPLETADO") return@mapNotNull null
             val time = document.getTimestamp("fechaHora")?.toDate()?.toInstant() ?: return@mapNotNull null
             fun text(field: String) = document.getString(field)?.trim()?.takeIf { it.isNotEmpty() }
@@ -27,7 +27,7 @@ class ReportRepository {
                 document.getLong("cantidad") ?: 0, text("registradoPorId") ?: "sin-usuario:${document.id}", text("registradoPorNombre") ?: "No registrado",
                 text("recibidoPor") ?: "No registrado", text("tiendaOrigenId").orEmpty(), text("tiendaOrigenNombre") ?: "Sin tienda",
                 text("tiendaDestinoId").orEmpty(), text("tiendaDestinoNombre") ?: "Sin tienda", text("estadoPago"), time)
-        }
+        } }
         return ReportPage(records, documents.lastOrNull(), documents.size == 100)
     }
 }

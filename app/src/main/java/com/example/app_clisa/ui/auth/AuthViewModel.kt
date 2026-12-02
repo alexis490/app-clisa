@@ -24,6 +24,7 @@ import com.google.firebase.firestore.ListenerRegistration
 import com.example.app_clisa.data.AccessPolicy
 import com.example.app_clisa.data.AppModule
 import com.example.app_clisa.data.UserProfiles
+import com.example.app_clisa.data.PerformanceMetrics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -39,6 +40,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     private val profiles = UserProfiles()
     private val preferences = application.getSharedPreferences("clisa_session", Context.MODE_PRIVATE)
     private var profileListener: ListenerRegistration? = null
+    private var profileListenerMetrics: PerformanceMetrics.ListenerToken? = null
     private var monitoredUid: String? = null
     var state by mutableStateOf(AuthUiState())
         private set
@@ -63,7 +65,13 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     init {
         auth.addIdTokenListener(tokenListener)
         if (!preferences.getBoolean("remember", false)) auth.signOut()
-        else if (auth.currentUser != null) execute { checkAccess() }
+        else if (auth.currentUser != null) {
+            PerformanceMetrics.navigationStarted("session_restore")
+            execute {
+                checkAccess()
+                PerformanceMetrics.navigationEvent("navigation_selected", "home")
+            }
+        }
     }
 
     private fun execute(block: suspend () -> Unit) = executeWithCompletion(block) {}
@@ -81,9 +89,12 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun login(email: String, password: String, remember: Boolean) = execute {
-        auth.signInWithEmailAndPassword(email.trim(), password).result()
+        PerformanceMetrics.measure("login", "firebase_auth_sign_in") {
+            auth.signInWithEmailAndPassword(email.trim(), password).result()
+        }
         preferences.edit().putBoolean("remember", remember).apply()
         checkAccess()
+        PerformanceMetrics.navigationEvent("navigation_selected", "home")
     }
 
     fun register(name: String, email: String, password: String) = execute {
@@ -91,6 +102,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         user.updateProfile(UserProfileChangeRequest.Builder().setDisplayName(name.trim()).build()).result()
         preferences.edit().putBoolean("remember", false).apply()
         checkAccess()
+        PerformanceMetrics.navigationEvent("navigation_selected", "home")
     }
 
     fun google(context: Context, remember: Boolean) = execute {
@@ -99,18 +111,26 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         // Explicit button flow also supports accounts needing re-authentication
         // and lets the user add an account when the bottom sheet has none to offer.
         val option = GetSignInWithGoogleOption.Builder(context.getString(id)).build()
-        val credential = CredentialManager.create(context).getCredential(context, GetCredentialRequest.Builder().addCredentialOption(option).build()).credential
+        val credential = PerformanceMetrics.measure("login", "google_credential_picker") {
+            CredentialManager.create(context).getCredential(context, GetCredentialRequest.Builder().addCredentialOption(option).build()).credential
+        }
         check(credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) { "No se recibió una cuenta válida de Google." }
         val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
-        auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).result()
+        PerformanceMetrics.measure("login", "google_firebase_sign_in") {
+            auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).result()
+        }
         preferences.edit().putBoolean("remember", remember).apply()
         checkAccess()
+        PerformanceMetrics.navigationEvent("navigation_selected", "home")
     }
 
     private suspend fun checkAccess() {
+        val checkSpan = PerformanceMetrics.begin("auth", "check_access")
+        var checkSucceeded = false
+        try {
         val user = auth.currentUser ?: error("Vuelve a iniciar sesión.")
-        val claims = user.getIdToken(true).result().claims
-        val document = profiles.ensure(user, claims)
+        val claims = PerformanceMetrics.measure("auth", "get_id_token_force") { user.getIdToken(true).result().claims }
+        val document = PerformanceMetrics.measure("auth", "profile_transaction") { profiles.ensure(user, claims) }
         check(document["estado"] == "ACTIVO") { "Tu cuenta está bloqueada. Contacta al administrador." }
         val role = AccessPolicy.requireAccess(claims, document["role"] as? String, document["estado"] as? String, AppModule.RECORDS)
         check(auth.currentUser?.uid == user.uid) { "La sesión cambió. Vuelve a iniciar sesión." }
@@ -129,6 +149,11 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            profileListenerMetrics = PerformanceMetrics.listenerOpened("auth", "own_profile")
+        }
+        checkSucceeded = true
+        } finally {
+            checkSpan.end(checkSucceeded)
         }
     }
 
@@ -137,16 +162,69 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         else onComplete()
     }
 
+    /**
+     * Reuses the profile verified by checkAccess while its UID-scoped server listener is active.
+     * getIdToken(false) validates current claims and lets Firebase refresh an expired token, without
+     * forcing a token refresh or profile transaction for every module tap.
+     */
+    private suspend fun validateCachedAccess(module: AppModule): Boolean {
+        val profile = state.profile ?: return false
+        val user = auth.currentUser ?: return false
+        if (user.uid != profile.uid || monitoredUid != user.uid || profileListener == null) return false
+
+        val claims = try {
+            PerformanceMetrics.measure("auth", "get_id_token_cached") { user.getIdToken(false).result().claims }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            invalidateSession("No se pudieron verificar tus permisos. Vuelve a iniciar sesión.")
+            throw e
+        }
+
+        if (auth.currentUser?.uid != user.uid || state.profile != profile || monitoredUid != user.uid) {
+            invalidateSession("La sesión cambió. Vuelve a iniciar sesión.")
+            error("La sesión cambió. Vuelve a iniciar sesión.")
+        }
+
+        val verifiedRole = AccessPolicy.verifiedRole(claims, profile.role, "ACTIVO")
+        if (verifiedRole == null) {
+            invalidateSession("Los permisos de tu sesión cambiaron. Vuelve a iniciar sesión.")
+            error("Los permisos de tu sesión cambiaron. Vuelve a iniciar sesión.")
+        }
+        check(AccessPolicy.allows(verifiedRole, module)) { "Tu rol no tiene acceso a este módulo." }
+        return true
+    }
+
     fun authorize(module: AppModule, onAllowed: () -> Unit) = execute {
-        checkAccess()
-        check(AccessPolicy.allows(state.profile?.role, module)) { "Tu rol no tiene acceso a este módulo." }
-        onAllowed()
+        val moduleName = if (module == AppModule.REGISTER) "register_scan" else module.name.lowercase()
+        PerformanceMetrics.navigationEvent("authorize_started", moduleName)
+        val span = PerformanceMetrics.begin("navigation", "authorize_${moduleName}")
+        var succeeded = false
+        try {
+            val reusedSession = PerformanceMetrics.measure("auth", "cached_session_validation") {
+                validateCachedAccess(module)
+            }
+            if (!reusedSession) {
+                checkAccess()
+                check(AccessPolicy.allows(state.profile?.role, module)) { "Tu rol no tiene acceso a este módulo." }
+            }
+            PerformanceMetrics.navigationEvent("navigation_authorized", moduleName)
+            onAllowed()
+            succeeded = true
+        } catch (t: Throwable) {
+            PerformanceMetrics.navigationEvent("authorization_failed", moduleName)
+            throw t
+        } finally {
+            span.end(succeeded)
+        }
     }
 
     private fun stopMonitoring() {
         monitoredUid = null
         profileListener?.remove()
         profileListener = null
+        profileListenerMetrics?.close()
+        profileListenerMetrics = null
     }
 
     private fun invalidateSession(message: String) {

@@ -41,12 +41,14 @@ private val activeImportStates = setOf("COMPARISON", "CLASSIFICATION", "SYNCING"
 
 /** Backend owns parsing, scope validation, classification, proposals and all inventory writes. */
 @Composable
-internal fun ExcelImportAction(modifier: Modifier = Modifier, initialJob: JSONObject? = null, backend: ClisaBackendClient? = null) {
+internal fun ExcelImportAction(modifier: Modifier = Modifier, initialJob: JSONObject? = null, backend: ClisaBackendClient? = null,
+    onImportCompleted: (String) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember(backend) { backend ?: ClisaBackendClient(FirebaseBackendSession()) }
     val preferences = remember { context.getSharedPreferences("excel-import-resume", 0) }
     val uid = client.currentUid
+    var notifiedImportId by remember(uid) { mutableStateOf<String?>(null) }
     var savedImportId by remember(uid) { mutableStateOf<String?>(null) }
     var visible by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -117,6 +119,10 @@ internal fun ExcelImportAction(modifier: Modifier = Modifier, initialJob: JSONOb
         job = value
         if (value.optString("status") == "SYNCING") syncConnection = "CONNECTED"
         if (value.has("id") && uid != null) preferences.edit().putString(uid, value.getString("id")).apply()
+        if (value.optString("status") in setOf("COMPLETED", "PARTIAL") && value.has("id") && notifiedImportId != value.getString("id")) {
+            notifiedImportId = value.getString("id")
+            onImportCompleted(value.getString("id"))
+        }
     }
     suspend fun advance(initial: JSONObject) {
         var value = initial; rememberJob(value)

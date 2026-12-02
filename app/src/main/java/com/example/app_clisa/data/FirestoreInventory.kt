@@ -28,38 +28,48 @@ class FirestoreInventory {
     /** Refresh only on explicit retry; reference data has no permanent listeners. */
     suspend fun loadReferenceData(refreshCredentials: Boolean = false): InventoryData {
         val user = auth.currentUser ?: error("Inicia sesión para acceder a Firestore.")
-        user.getIdToken(refreshCredentials).inventoryAwait()
-        val stores = db.collection("tiendas").whereIn(FieldPath.documentId(), listOf("clisa", "toqen"))
-            .get(Source.SERVER).inventoryAwait().documents.map {
-                LiveStore(it.id, it.getString("nombre") ?: it.id.uppercase(), it.getString("estado") == "ACTIVA")
-            }
-        val documents = try {
-            db.collection("receptores").whereEqualTo("activo", true).whereEqualTo("tiendaId", "toqen")
+        PerformanceMetrics.measure("register_scan", "get_id_token") { user.getIdToken(refreshCredentials).inventoryAwait() }
+        val storeDocuments = PerformanceMetrics.measure("register_scan", "stores_query") {
+            db.collection("tiendas").whereIn(FieldPath.documentId(), listOf("clisa", "toqen"))
                 .get(Source.SERVER).inventoryAwait().documents
+        }
+        val stores = PerformanceMetrics.measureLocal("register_scan", "stores_mapping") {
+            storeDocuments.map { LiveStore(it.id, it.getString("nombre") ?: it.id.uppercase(), it.getString("estado") == "ACTIVA") }
+        }
+        val documents = try {
+            PerformanceMetrics.measure("register_scan", "receivers_query") {
+                db.collection("receptores").whereEqualTo("activo", true).whereEqualTo("tiendaId", "toqen")
+                    .get(Source.SERVER).inventoryAwait().documents
+            }
         } catch (e: FirebaseFirestoreException) {
             if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED)
                 throw IllegalStateException("La sesión se conectó a Firebase, pero las reglas no autorizan leer receptores. Revisa los permisos publicados de esta colección y de tu cuenta.", e)
             throw e
         }
-        val receivers = documents.mapNotNull { document ->
-            val name = document.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() }
-            name?.let { LiveReceiver(document.id, it, "toqen") }
-        }.sortedWith(compareBy<LiveReceiver> { it.name.lowercase() }.thenBy { it.id })
+        val receivers = PerformanceMetrics.measureLocal("register_scan", "receivers_mapping_sort") {
+            documents.mapNotNull { document ->
+                val name = document.getString("nombre")?.trim()?.takeIf { it.isNotEmpty() }
+                name?.let { LiveReceiver(document.id, it, "toqen") }
+            }.sortedWith(compareBy<LiveReceiver> { it.name.lowercase() }.thenBy { it.id })
+        }
         return InventoryData(receivers = receivers, stores = stores, loading = false)
     }
     suspend fun resolveCode(raw: String): CodeMatch? {
         val code = raw.trim()
         require(code.isNotEmpty()) { "Ingresa el código del producto." }
-        val documents = db.collection("productos").whereEqualTo("codigo", code)
-            .limit(2).get(Source.SERVER).inventoryAwait().documents
+        val documents = PerformanceMetrics.measure("register_scan", "product_code_query") {
+            db.collection("productos").whereEqualTo("codigo", code).limit(2).get(Source.SERVER).inventoryAwait().documents
+        }
         check(documents.size <= 1) { "El código corresponde a más de un producto. Revisa el inventario." }
         if (documents.isNotEmpty()) return documents.single().liveProduct()?.let { CodeMatch(it) }
-        val entries = db.collection("existencias").whereEqualTo("codigo", code)
-            .limit(2).get(Source.SERVER).inventoryAwait().documents
+        val entries = PerformanceMetrics.measure("register_scan", "existence_code_query") {
+            db.collection("existencias").whereEqualTo("codigo", code).limit(2).get(Source.SERVER).inventoryAwait().documents
+        }
         check(entries.size <= 1) { "El código corresponde a más de una existencia. Revisa el inventario." }
         val entry = entries.singleOrNull()?.stockEntry() ?: return null
-        val product = db.collection("productos").document(entry.productId).get(Source.SERVER)
-            .inventoryAwait().liveProduct() ?: return null
+        val product = PerformanceMetrics.measure("register_scan", "product_by_id_query") {
+            db.collection("productos").document(entry.productId).get(Source.SERVER).inventoryAwait().liveProduct()
+        } ?: return null
         return CodeMatch(product, entry)
     }
 
