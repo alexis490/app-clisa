@@ -2,6 +2,8 @@ package com.example.app_clisa.data
 
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.*
+import com.example.app_clisa.data.backend.ClisaBackendClient
+import com.example.app_clisa.data.backend.FirebaseBackendSession
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.time.Instant
@@ -17,6 +19,7 @@ enum class UserFilter(val state: String?) { ALL(null), ACTIVE("ACTIVO"), BLOCKED
 class UserDirectory {
     private val db = FirebaseFirestore.getInstance()
     private val auth = FirebaseAuth.getInstance()
+    private val backend = ClisaBackendClient(FirebaseBackendSession(auth))
     suspend fun access(): DirectoryAccess {
         FirestoreAccess.requireModule(AppModule.USERS)
         val user = auth.currentUser ?: error("Inicia sesión para consultar usuarios.")
@@ -73,6 +76,14 @@ class UserDirectory {
                 transaction.update(reference, mapOf("estado" to next, "actualizadoEn" to FieldValue.serverTimestamp()))
             target.user().copy(state = next)
         }.inventoryAwait()
+    }
+    suspend fun setRole(user: DirectoryUser, next: String): DirectoryUser {
+        val actor = auth.currentUser ?: error("Vuelve a iniciar sesión.")
+        val claims = actor.getIdToken(true).inventoryAwait().claims
+        val role = UserManagementPolicy.canManage(claims)
+        UserManagementPolicy.validateRoleChange(DirectoryAccess(actor.uid, role), user.id, next)
+        backend.changeUserRole(user.id, next)
+        return user.copy(role = next)
     }
     private fun DocumentSnapshot.user() = DirectoryUser(id, text("displayName") ?: text("username") ?: "Sin nombre",
         text("email") ?: "Sin correo", text("role"), text("estado"), text("storeName"),

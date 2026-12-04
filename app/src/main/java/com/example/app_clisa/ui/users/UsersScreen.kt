@@ -27,8 +27,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.example.app_clisa.data.*
+import com.example.app_clisa.data.backend.BackendFailure
 import com.example.app_clisa.ui.registration.RegisterIcon
 import com.example.app_clisa.ui.registration.RegistrationBanner
+import com.google.firebase.FirebaseNetworkException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -76,6 +78,7 @@ fun UsersScreen(onBack: () -> Unit, authenticated: Boolean) {
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var pendingState by remember { mutableStateOf<String?>(null) }
+    var pendingRole by remember { mutableStateOf<String?>(null) }
     fun leave() { if (!saving) { if (selected != null) selected = null else onBack() } }
     BackHandler { leave() }
     LaunchedEffect(authenticated, filter, reload) {
@@ -178,14 +181,23 @@ fun UsersScreen(onBack: () -> Unit, authenticated: Boolean) {
                             CardTitle("shield", "Rol y permisos")
                             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("Rol actual", color = Muted, modifier = Modifier.weight(1f))
-                                OutlinedButton(onClick = { notice = "Esta función aún no está disponible." },
-                                    enabled = access?.canManage == true && access?.uid != user.id && user.role in listOf("USER", "ADMIN") && !saving,
-                                    shape = RoundedCornerShape(9.dp), border = BorderStroke(1.dp, Border)) {
-                                    Text(roleName(user.role), color = White); Spacer(Modifier.width(24.dp)); RegisterIcon("down", White, null, 18.dp)
+                                var roleMenu by remember(user.id) { mutableStateOf(false) }
+                                Box {
+                                    OutlinedButton(onClick = { roleMenu = true },
+                                        enabled = access?.canManage == true && access?.uid != user.id && user.role in listOf("USER", "ADMIN") && !saving,
+                                        shape = RoundedCornerShape(9.dp), border = BorderStroke(1.dp, Border)) {
+                                        Text(roleName(user.role), color = White); Spacer(Modifier.width(24.dp)); RegisterIcon("down", White, null, 18.dp)
+                                    }
+                                    DropdownMenu(expanded = roleMenu, onDismissRequest = { roleMenu = false }) {
+                                        listOf("USER", "ADMIN").forEach { role ->
+                                            DropdownMenuItem(text = { Text(roleName(role)) }, enabled = role != user.role,
+                                                onClick = { roleMenu = false; pendingRole = role })
+                                        }
+                                    }
                                 }
                             }
                             Surface(Modifier.padding(12.dp), shape = RoundedCornerShape(10.dp), color = Color(0xFF032858), border = BorderStroke(1.dp, Blue)) {
-                                Text("El rol define las funciones a las que puede acceder el usuario. Solo un administrador autorizado puede modificarlo.",
+                                Text("El rol define las funciones disponibles. Solo un Super Admin puede cambiar entre Usuario y Admin.",
                                     color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                             }
                         }
@@ -238,6 +250,30 @@ fun UsersScreen(onBack: () -> Unit, authenticated: Boolean) {
                         finally { saving = false }
                     }
                 }) { Text("Confirmar") } }, dismissButton = { TextButton(onClick = { pendingState = null }) { Text("Cancelar") } })
+        }
+        pendingRole?.let { next ->
+            val user = selected
+            if (user != null) AlertDialog(onDismissRequest = { if (!saving) pendingRole = null },
+                title = { Text("Cambiar rol") },
+                text = { Text("¿Cambiar la cuenta de ${user.name} de ${roleName(user.role)} a ${roleName(next)}? Sus permisos se actualizarán con el nuevo rol.") },
+                confirmButton = { TextButton(enabled = !saving, onClick = {
+                    saving = true
+                    scope.launch {
+                        try {
+                            val updated = repository.setRole(user, next)
+                            selected = updated
+                            page = page?.copy(users = page!!.users.map { if (it.id == updated.id) updated else it })
+                            counts = null
+                            notice = "El rol de ${updated.name} se actualizó a ${roleName(updated.role)}."
+                            pendingRole = null
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: BackendFailure) { notice = e.problem.userMessage }
+                        catch (_: FirebaseNetworkException) { notice = "No se pudo conectar con Firebase Authentication. Revisa tu conexión e inténtalo de nuevo." }
+                        catch (e: Exception) { notice = inventoryError(e) }
+                        finally { saving = false }
+                    }
+                }) { Text("Confirmar") } },
+                dismissButton = { TextButton(enabled = !saving, onClick = { pendingRole = null }) { Text("Cancelar") } })
         }
         notice?.let { AlertDialog(onDismissRequest = { notice = null }, title = { Text("Gestión de usuarios") }, text = { Text(it) },
             confirmButton = { TextButton(onClick = { notice = null }) { Text("Entendido") } }) }

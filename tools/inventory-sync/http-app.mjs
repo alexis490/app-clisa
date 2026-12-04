@@ -19,7 +19,7 @@ export function createHttpApp({config,firebase=null,logger=()=>{},automaticImpor
  app.use((req,res,next)=>{
   res.locals.requestId=randomUUID();res.set('Cache-Control','no-store');res.set('X-Request-Id',res.locals.requestId);
   const start=Date.now(),controller=new AbortController();res.locals.signal=controller.signal;
-  const route=req.path==='/health'?'health':req.path==='/v1/admin/status'?'admin-status':req.path==='/v1/admin/excel-format'?'excel-format':req.path==='/v1/admin/excel-imports'?'excel-upload':/^\/v1\/admin\/excel-imports\/[^/]+(?:\/(?:advance|review|classify|confirm))?$/.test(req.path)?'excel-job':'other';
+  const route=req.path==='/health'?'health':req.path==='/v1/admin/status'?'admin-status':/^\/v1\/admin\/users\/[^/]+\/role$/.test(req.path)?'user-role-change':req.path==='/v1/admin/excel-format'?'excel-format':req.path==='/v1/admin/excel-imports'?'excel-upload':/^\/v1\/admin\/excel-imports\/[^/]+(?:\/(?:advance|review|classify|confirm))?$/.test(req.path)?'excel-job':'other';
   res.locals.phase='authorization';
   const event=(name,extra={})=>{if(route!=='health')logger({event:name,requestId:res.locals.requestId,route,method:req.method,phase:res.locals.phase,durationMs:Date.now()-start,...extra});};
   event('http_request_started');
@@ -84,6 +84,21 @@ export function createHttpApp({config,firebase=null,logger=()=>{},automaticImpor
   }catch(error){forwardAuthError(error,res,next);}
  });
  app.get('/v1/admin/status',(req,res)=>res.json({mode:imports?'AUTOMATIC_IMPORT':'SAFE_PREVIEW',inventoryWritesEnabled:Boolean(imports),capabilities:['status','prepare-proposal',...(imports?['automatic-import']:[])]}));
+ app.post('/v1/admin/users/:id/role',express.json({limit:'1kb'}),async(req,res,next)=>{
+  try{
+   const actor=res.locals.principal;
+   if(actor.role!=='SUPER_ADMIN')throw new HttpError(403,'FORBIDDEN');
+   if(!/^[A-Za-z0-9_-]{1,128}$/.test(req.params.id)||!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).length!==1||!['USER','ADMIN'].includes(req.body.role))throw new HttpError(400,'INVALID_ROLE_CHANGE');
+   const changed=await bounded(()=>firebase.setManagedUserRole(actor.uid,req.params.id,req.body.role));
+   if(!finished(res))res.json({schemaVersion:1,uid:changed.uid,role:changed.role});
+  }catch(error){
+   if(error instanceof HttpError)return next(error);
+   if(error?.message==='USER_NOT_FOUND')return next(new HttpError(404,'USER_NOT_FOUND'));
+   if(error?.message==='ROLE_CHANGE_CONFLICT')return next(new HttpError(409,'ROLE_CHANGE_CONFLICT'));
+   if(error?.message==='ROLE_CHANGE_FORBIDDEN'||error?.message==='ROLE_CLAIMS_MISMATCH')return next(new HttpError(403,'FORBIDDEN'));
+   next(error);
+  }
+ });
  let preparing=false;
  app.post('/v1/admin/imports/prepare',async(req,res,next)=>{
   if(preparing)return reject(res,503,'PREPARATION_BUSY');preparing=true;
@@ -142,6 +157,8 @@ export function createHttpApp({config,firebase=null,logger=()=>{},automaticImpor
  app.use((req,res)=>reject(res,404,'NOT_FOUND'));
  app.use((error,req,res,next)=>{
   if(res.headersSent||finished(res))return;
+  if(error?.type==='entity.parse.failed')return reject(res,400,'INVALID_JSON');
+  if(error?.type==='entity.too.large')return reject(res,413,'REQUEST_TOO_LARGE');
   if(error instanceof HttpError){if(error.status===408||error.status===413)res.set('Connection','close');return reject(res,error.status,error.code);}
   reject(res,503,'SERVICE_UNAVAILABLE');
  });

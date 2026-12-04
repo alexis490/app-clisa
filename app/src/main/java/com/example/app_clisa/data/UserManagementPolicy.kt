@@ -10,4 +10,9 @@ internal object UserManagementPolicy {
         check(access.canManage) { "Solo un Super Admin puede administrar cuentas." }
         check(access.uid != targetId) { "No puedes cambiar el estado de tu propia cuenta desde este panel." }
     }
+    fun validateRoleChange(access: DirectoryAccess, targetId: String, next: String) {
+        require(next in listOf("USER", "ADMIN")) { "El rol seleccionado no es válido." }
+        check(access.canManage) { "Solo un Super Admin puede cambiar roles." }
+        check(access.uid != targetId) { "No puedes cambiar tu propio rol desde este panel." }
+    }
 }

@@ -63,6 +63,16 @@ internal class ClisaBackendClient(
             }
         }
     }
+    suspend fun changeUserRole(userId: String, role: String): String {
+        require(userId.matches(Regex("[A-Za-z0-9_-]{1,128}")) && role in setOf("USER", "ADMIN"))
+        val uid = session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
+        val url = base.newBuilder().addPathSegments("v1/admin/users").addPathSegment(userId).addPathSegment("role").build()
+        val body = JSONObject().put("role", role).toString().toRequestBody("application/json".toMediaType())
+        val result = protected(url.encodedPath.removePrefix("/"), uid, body)
+        if (result.optInt("schemaVersion") != 1 || result.optString("uid") != userId || result.optString("role") != role)
+            throw BackendFailure(BackendProblem.UNSAFE_RESPONSE)
+        return role
+    }
     suspend fun checkConnection(): String {
         // Warm-up contains no credentials and is explicit, never a background listener/poll.
         val uid = session.currentUid() ?: throw BackendFailure(BackendProblem.SESSION)
